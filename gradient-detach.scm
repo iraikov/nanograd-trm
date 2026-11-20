@@ -16,7 +16,7 @@
    iterate-supervised multi-phase-supervised
    recursive-refinement
    
-   ;; TRM-specific convenience wrappers (examples using general patterns)
+   ;; Illustrations of the general patterns on a three-variable recursion
    trm-recursive-phase trm-forward-with-phases
    
    ;; Utilities
@@ -445,15 +445,22 @@
                           (+ iter 1))))))))
 
   ;;; ==================================================================
-  ;;; TRM-Specific Patterns (Example Usage of General Patterns)
+  ;;; Three-Variable Recursion Patterns (Illustrations)
   ;;;
-  ;;; These are convenience wrappers that show how to use the general
-  ;;; patterns for the Tiny Recursive Model (TRM) architecture.
+  ;;; Two wrappers that illustrate the general patterns above on a
+  ;;; recursion with three variables in the style of recursive reasoning
+  ;;; models: an input x, an answer y and a latent state z, with several
+  ;;; z updates followed by one y update per cycle, and cycles run first
+  ;;; without and then with gradients.
   ;;;
-  ;;; TRM has a specific structure:
-  ;;;   - Three variables: x (input), y (answer), z (reasoning latent)
-  ;;;   - Update pattern: n z-updates, then 1 y-update per cycle
-  ;;;   - Training: T-detached cycles without gradients, T-grad with gradients
+  ;;; They are generic examples, not the Tiny Recursive Model algorithm.
+  ;;; Their network takes (x y z) for every update, they cut the graph
+  ;;; with detach after each step instead of running on detached
+  ;;; parameters, and they collect histories of states.  The paper's
+  ;;; recursion, where the answer update does not see x and detached
+  ;;; cycles run on detached parameters and inputs, is
+  ;;; trm-latent-recursion and trm-deep-recursion in the nanograd-trm
+  ;;; module.
   ;;;
   ;;; Other models (DEQ, HRM, Neural ODEs, etc.) could have their own
   ;;; wrappers using the same general patterns above.
@@ -463,37 +470,37 @@
                                #!key 
                                (detach? #t)
                                (return-intermediates? #f))
-    "TRM-specific convenience wrapper: Execute one TRM recursion phase.
-     
-     TRM has a specific three-variable structure (x, y, z) and update pattern.
-     Other models would create their own wrappers using iterate-supervised
-     and multi-phase-supervised.
-     
-     TRM recursion phase implements:
-       for i in range(n):
-         z = net(x, y, z)    # Update reasoning latent
-       y = net(y, z)         # Update answer
-     
+    "Generic illustration of one cycle of a three-variable recursion:
+     N-RECURSIONS updates of the latent state z, then one update of the
+     answer y.  This is an example of the patterns in this module, not
+     the Tiny Recursive Model algorithm; for that, see
+     trm-latent-recursion in the nanograd-trm module.
+
+     The cycle computes:
+       repeat n-recursions times:
+         z = net(x, y, z)    update the latent state
+       y = net(x, y, z)      update the answer
+
+     The same three-argument network makes both updates.  (In the
+     paper's recursion the answer update takes only y and z.)
+
      Parameters:
-       net                   : TRM network (x y z) -> output
+       net                   : network (x y z) -> new state
        x                     : input tensor (constant)
-       y                     : answer/prediction tensor
-       z                     : reasoning latent tensor
-       n-recursions          : number of z-updates (typically 6 in TRM paper)
-       detach?               : if #t, detach z between recursions
-       return-intermediates? : if #t, return list of all z states
-     
-     Returns:
-       If return-intermediates? = #f: (values y-new z-new '())
-       If return-intermediates? = #t: (values y-new z-new z-history)
-     
-     Implementation note:
-       This uses iterate-supervised for the z-updates.
-     
-     Example - Standard TRM cycle:
-       (let-values (((y-new z-new) 
-                     (trm-recursive-phase transformer x y z 6 
-                                          detach?: #t)))
+       y                     : answer tensor
+       z                     : latent state tensor
+       n-recursions          : number of z updates
+       detach?               : if #t, detach z after each update and
+                               the new y
+       return-intermediates? : if #t, also return the list of z states
+
+     Returns three values:
+       (values y-new z-new #f)         without intermediates
+       (values y-new z-new z-history)  with intermediates
+
+     Example:
+       (let-values (((y-new z-new _)
+                     (trm-recursive-phase net x y z 6 detach?: #t)))
          ...)
      
      For other models, create similar wrappers:
@@ -546,58 +553,58 @@
                                    (T-grad 1)
                                    (collect-supervision? #f)
                                    (collect-z-history? #f))
-    "TRM-specific convenience wrapper: Complete TRM forward with multiple phases.
-     
-     This shows how TRM uses the general multi-phase pattern with its
-     specific three-variable structure. Other models would create similar
-     wrappers with their own variable structures.
-     
-     TRM training strategy:
-       # T-detached cycles without gradients (memory efficient exploration)
-       for cycle in range(T-detached):
-         for step in range(n):
-           z = net(x, y, z)  # detached
-         y = net(y, z)
-       
-       # T-grad cycles with gradients (expensive but accurate learning)
-       for cycle in range(T-grad):
-         for step in range(n):
-           z = net(x, y, z)  # with gradients
-         y = net(y, z)
-     
+    "Generic illustration of a multi-phase three-variable recursion:
+     T-DETACHED cycles of trm-recursive-phase whose results are cut from
+     the graph, then T-GRAD cycles that keep it, optionally collecting
+     the answers and latent states along the way.  This is an example of
+     the multi-phase pattern, not the Tiny Recursive Model algorithm;
+     for that, see trm-deep-recursion in the nanograd-trm module, which
+     runs its detached cycles on detached parameters and inputs and
+     updates the answer from y and z only.
+
+     The phases compute:
+       repeat T-detached times:      results detached after each step
+         repeat n times: z = net(x, y, z)
+         y = net(x, y, z)
+       repeat T-grad times:          with gradients
+         repeat n times: z = net(x, y, z)
+         y = net(x, y, z)
+
+     Detaching the results stops gradients from reaching earlier
+     cycles, but the network's parameters still take part in the graph
+     of each step until it is cut.
+
      Parameters:
-       net                : TRM network (x y z) -> output
+       net                : network (x y z) -> new state
        x                  : input tensor
-       y-init             : initial answer/prediction
-       z-init             : initial reasoning latent
-       n                  : recursions per cycle (typically 6 in TRM paper)
-       T-detached         : cycles without gradients (typically 2)
-       T-grad             : cycles with gradients (typically 1)
-       collect-supervision?: if #t, collect y at each cycle for deep supervision
-       collect-z-history?: Collect z-history for self-supervised losses
+       y-init             : initial answer
+       z-init             : initial latent state
+       n                  : z updates per cycle
+       T-detached         : cycles whose results are detached
+       T-grad             : cycles with gradients
+       collect-supervision?: if #t, collect y after each cycle
+       collect-z-history?: if #t, collect every z state
    
-   Returns:
-     - If both collect flags are #f: (values y-final z-final)
-     - If only collect-supervision?: (values y-final z-final y-history)
-     - If only collect-z-history?: (values y-final z-final z-history)
-     - If both flags are #t: (values y-final z-final y-history z-history)
-     
-     Implementation note:
-       This is a specialized wrapper. For general multi-phase iteration,
-       use multi-phase-supervised directly.
-     
-     Example - Standard TRM forward:
-       (let-values (((y z) (trm-forward-with-phases 
-                             transformer x y-init z-init
+     Returns:
+       both collect flags #f:      (values y-final z-final)
+       collect-supervision? only:  (values y-final z-final y-history)
+       collect-z-history? only:    (values y-final z-final z-history)
+       both flags #t:              (values y-final z-final y-history z-history)
+
+     For other multi-phase iterations, use multi-phase-supervised
+     directly.
+
+     Example:
+       (let-values (((y z) (trm-forward-with-phases
+                             net x y-init z-init
                              n: 6 T-detached: 2 T-grad: 1)))
          ...)
-     
-     Example - Deep supervision training:
-       (let-values (((y z y-history) 
-                     (trm-forward-with-phases 
-                       transformer x y-init z-init
+
+     Example, collecting the answer after each cycle:
+       (let-values (((y z y-history)
+                     (trm-forward-with-phases
+                       net x y-init z-init
                        collect-supervision?: #t)))
-         (define loss (deep-supervision-loss y-history targets))
          ...)
      
      Other model examples using general patterns:
@@ -606,14 +613,14 @@
        - Neural ODE: Use iterate-supervised with ode integration
      "
       
-  ;; Helper: Run one or more TRM cycles
+  ;; Helper: Run one or more cycles
   (define (run-cycles T-count y-start z-start detach? collect-y? collect-z?)
-    "Run T-count TRM cycles, optionally collecting histories.
-     Returns: (values y-final z-final y-history z-history)"
-    
+    "Run T-count cycles from Y-START and Z-START, optionally collecting
+     histories.  Returns: (values y-final z-final y-history z-history)"
+
     (let loop ((cycle 0)
-               (y y-start)       ; FIXED: Now uses parameter instead of y-init
-               (z z-start)       ; FIXED: Now uses parameter instead of z-init
+               (y y-start)
+               (z z-start)
                (y-acc (if collect-y? '() #f))
                (z-acc (if collect-z? '() #f)))
       

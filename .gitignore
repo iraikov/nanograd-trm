@@ -1,0 +1,22 @@
+# Editor backups and lock files
+*~
+*.scm#*
+.#*.scm
+*.ss#*
+.#*.ss
+
+# chicken-install build products
+*.import.scm
+*.build.sh
+*.install.sh
+*.link
+*.a
+*.o
+*.so
+
+# Model checkpoints
+*.ngrd
+*.ngrd.meta
+
+# Local Claude Code settings
+.claude/

@@ -67,11 +67,11 @@
    (srfi 4)
    yasos
    datatype
-   (only cbor write-cbor-file read-cbor-file)
+   (only cbor write-cbor-file)
    nanograd-autograd
    nanograd-spec
    (only nanograd-optimizer make-adamw step! set-learning-rate! get-learning-rate
-         optimizer-state optimizer-buffers load-optimizer-state!)
+         optimizer->serializable restore-optimizer!)
    (only nanograd-training make-constant-schedule make-linear-warmup-schedule
          make-cosine-schedule clip-gradients-by-norm! compute-gradient-norm)
    (only nanograd-ema make-ema ema-update! ema-get-params)
@@ -522,68 +522,44 @@
          (config . ,(trm-config->alist (trm-config model)))
          (variables . ,(vars->serializable (trm-vars model)))
          (ema . ,(and ema (vars->serializable (ema-params-vars model ema))))
-         (optimizer . ((state . ,(optimizer-state optimizer))
-                       (buffers . ,(optimizer-buffers optimizer))))
+         (optimizer . ,(optimizer->serializable optimizer))
          (trainer . ((step . ,(trainer-step trainer))
                      (settings . ,(trainer-settings trainer))))
          (extra . ,extra)))))
-
-  (define (copy-tensor-data! dst src)
-    (let ((d (tensor-data dst))
-          (s (tensor-data src)))
-      (case (tensor-dtype dst)
-        ((f32) (do ((i 0 (+ i 1))) ((= i (f32vector-length d)))
-                 (f32vector-set! d i (f32vector-ref s i))))
-        ((f64) (do ((i 0 (+ i 1))) ((= i (f64vector-length d)))
-                 (f64vector-set! d i (f64vector-ref s i)))))))
 
   (define (load-trm-checkpoint filepath #!key (schedule #f))
     "Reads a checkpoint written by save-trm-checkpoint and returns two
      values: a trainer in the saved state, whose model is
      (trainer-model trainer), and the extra data.  A trainer that used
      its own learning-rate schedule needs it again as SCHEDULE."
-    (let* ((ckpt (read-cbor-file filepath))
-           (field (lambda (alist key)
-                    (let ((entry (and (list? alist) (every pair? alist) (assq key alist))))
-                      (and entry (cdr entry))))))
-      (unless (eq? (field ckpt 'format) trm-checkpoint-format)
-        (error 'load-trm-checkpoint "not a TRM checkpoint" filepath))
-      (let ((version (field ckpt 'version)))
-        (unless (and (fixnum? version) (<= 1 version trm-checkpoint-version))
-          (error 'load-trm-checkpoint "unsupported checkpoint version" filepath version)))
-      (let* ((config (alist->trm-config (field ckpt 'config)))
-             (template (trm-vars (make-trm config rng: (make-rng 0))))
-             (model (make-trm config vars: (serializable->vars (field ckpt 'variables)
-                                                               template)))
-             (trainer-data (field ckpt 'trainer))
-             (settings (field trainer-data 'settings))
-             (custom? (field settings 'custom-schedule)))
-        (when (and custom? (not schedule))
-          (error 'load-trm-checkpoint
-                 "the checkpoint was trained with its own schedule; pass it as schedule:"))
-        (let* ((keywords (append-map (lambda (entry)
-                                       (if (eq? (car entry) 'custom-schedule)
-                                           '()
-                                           (list (string->keyword (symbol->string (car entry)))
-                                                 (cdr entry))))
-                                     settings))
-               (trainer (apply make-trm-trainer model
-                               initial-step: (field trainer-data 'step)
-                               schedule: schedule
-                               keywords))
-               (optimizer-data (field ckpt 'optimizer)))
-          (load-optimizer-state! (trainer-optimizer trainer)
-                                 (field optimizer-data 'state)
-                                 (field optimizer-data 'buffers))
-          (let ((ema (trainer-ema trainer))
-                (saved (field ckpt 'ema)))
-            (when (and ema saved)
-              (for-each copy-tensor-data!
-                        (ema-get-params ema)
-                        (tree-leaves
-                         (vars-params
-                          (serializable->vars saved
-                                              (make-vars (vars-params (trm-vars model)) '())))))))
-          (values trainer (or (field ckpt 'extra) '()))))))
+    (let* ((ckpt (read-checkpoint filepath
+                                  format: trm-checkpoint-format
+                                  version: trm-checkpoint-version))
+           (config (alist->trm-config (checkpoint-ref ckpt 'config)))
+           (template (trm-vars (make-trm config rng: (make-rng 0))))
+           (model (make-trm config vars: (serializable->vars (checkpoint-ref ckpt 'variables)
+                                                             template)))
+           (trainer-data (checkpoint-ref ckpt 'trainer))
+           (settings (checkpoint-ref trainer-data 'settings))
+           (custom? (checkpoint-ref settings 'custom-schedule)))
+      (when (and custom? (not schedule))
+        (error 'load-trm-checkpoint
+               "the checkpoint was trained with its own schedule; pass it as schedule:"))
+      (let* ((keywords (append-map (lambda (entry)
+                                     (if (eq? (car entry) 'custom-schedule)
+                                         '()
+                                         (list (string->keyword (symbol->string (car entry)))
+                                               (cdr entry))))
+                                   settings))
+             (trainer (apply make-trm-trainer model
+                             initial-step: (checkpoint-ref trainer-data 'step)
+                             schedule: schedule
+                             keywords)))
+        (restore-optimizer! (trainer-optimizer trainer) (checkpoint-ref ckpt 'optimizer))
+        (let ((ema (trainer-ema trainer))
+              (saved (checkpoint-ref ckpt 'ema)))
+          (when (and ema saved)
+            (load-vars! (ema-params-vars model ema) saved)))
+        (values trainer (or (checkpoint-ref ckpt 'extra) '())))))
 
 ) ;; end module

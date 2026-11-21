@@ -432,4 +432,98 @@
     (test-assert "make-trm rejects a malformed variables tree"
                  (raises? (lambda () (make-trm (trm-config a) vars: '(1 2)))))))
 
+;;; ==================================================================
+;;; Configuration as an association list
+;;; ==================================================================
+
+(test-group "Configuration Round Trip"
+  (let ((config (make-test-config 'attention)))
+    (test "alist->trm-config inverts trm-config->alist"
+          (trm-config->alist config)
+          (trm-config->alist (alist->trm-config (trm-config->alist config))))
+    (test-assert "a missing field is an error"
+                 (raises? (lambda ()
+                            (alist->trm-config (alist-delete 'n-sup
+                                                             (trm-config->alist config))))))))
+
+;;; ==================================================================
+;;; Batches
+;;; ==================================================================
+
+(define other-tokens '(4 2 0 1))
+
+(define (max-difference xs ys)
+  (fold max 0.0 (map (lambda (a b) (abs (- a b))) xs ys)))
+
+(define (single-run trm tokens)
+  "Logits and halting logit of one deep recursion on one problem."
+  (let ((x (trm-embed trm tokens)))
+    (let-values (((y0 z0) (trm-initial-state trm)))
+      (let-values (((y z logits halt) (trm-deep-recursion trm x y0 z0)))
+        (values logits halt)))))
+
+(for-each
+ (lambda (network)
+   (test-group (format #f "Batches (~A)" network)
+     (let* ((trm (make-test-trm network seed: 31))
+            (batch (list tokens other-tokens))
+            (x (trm-embed trm batch)))
+       (assert-shape (list 2 L D) x "embedded batch (2, L, D)")
+       (test "embedding a batch = embedding each problem"
+             (append (data->list (trm-embed trm tokens))
+                     (data->list (trm-embed trm other-tokens)))
+             (data->list x))
+       (test-assert "a problem of the wrong length in a batch is an error"
+                    (raises? (lambda () (trm-embed trm (list tokens '(1 2 3))))))
+       (let-values (((y0 z0) (trm-initial-state trm batch-size: 2))
+                    ((y1 z1) (trm-initial-state trm)))
+         (assert-shape (list 2 L D) y0 "initial answer (2, L, D)")
+         (test "every problem starts from y_init"
+               (append (data->list y1) (data->list y1)) (data->list y0))
+         (test "every problem starts from z_init"
+               (append (data->list z1) (data->list z1)) (data->list z0))
+         (let-values (((y z logits halt) (trm-deep-recursion trm x y0 z0))
+                      ((logits-a halt-a) (single-run trm tokens))
+                      ((logits-b halt-b) (single-run trm other-tokens)))
+           (assert-shape (list 2 L V) logits "batch logits (2, L, V)")
+           (assert-shape '(2) halt "batch halting logits (2)")
+           (test-assert "batch logits = logits of each problem"
+                        (< (max-difference (data->list logits)
+                                           (append (data->list logits-a)
+                                                   (data->list logits-b)))
+                           1e-12))
+           (test-assert "batch halting logits = halting logit of each problem"
+                        (< (max-difference (data->list halt)
+                                           (append (data->list halt-a) (data->list halt-b)))
+                           1e-12)))
+         (let-values (((y z logits halt history) (trm-deep-recursion/history trm x y0 z0))
+                      ((y2 z2 logits2 halt2) (trm-deep-recursion trm x y0 z0)))
+           (test "history: n latent states" 2 (length history))
+           (test-assert "history states have the batch shape and gradients"
+                        (every (lambda (h) (and (equal? (tensor-shape h) (list 2 L D))
+                                                (tensor-requires-grad? h)))
+                               history))
+           (test-assert "the last history state is the returned z"
+                        (same-data? (last history) z))
+           (test-assert "the other values equal those of trm-deep-recursion"
+                        (and (same-data? y y2) (same-data? z z2)
+                             (same-data? logits logits2) (same-data? halt halt2))))
+         ;; Gradients of a batch are the sums of the per-problem gradients.
+         (let ((grads (lambda () (append-map grad->list (parameters trm))))
+               (loss (lambda (logits halt)
+                       (add (sum-tensor (mul logits logits)) (sum-tensor halt)))))
+           (zero-grad-layer! trm)
+           (let-values (((y z logits halt) (trm-deep-recursion trm x y0 z0)))
+             (backward! (loss logits halt)))
+           (let ((batch-grads (grads)))
+             (zero-grad-layer! trm)
+             (let-values (((logits halt) (single-run trm tokens)))
+               (backward! (loss logits halt)))
+             (let-values (((logits halt) (single-run trm other-tokens)))
+               (backward! (loss logits halt)))
+             (test-assert "batch gradients = sum of per-problem gradients"
+                          (< (max-difference batch-grads (grads)) 1e-10))
+             (zero-grad-layer! trm)))))))
+ '(mixer attention))
+
 (test-exit)

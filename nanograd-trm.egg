@@ -24,6 +24,11 @@
              (extension nanograd-trm (source "trm.scm")
                         (component-dependencies nanograd-gradient-detach)
                         (csc-options "-O3" "-d1"))
+             (extension nanograd-trm-train (source "trm-train.scm")
+                        (component-dependencies nanograd-trm nanograd-ema
+                                                nanograd-self-supervised-losses
+                                                nanograd-gradient-detach)
+                        (csc-options "-O3" "-d1"))
              )
 
  (test-dependencies test)

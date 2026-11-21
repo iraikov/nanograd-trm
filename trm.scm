@@ -1,11 +1,11 @@
 ;;;; trm.scm - the Tiny Recursive Model
 ;;;
 ;;; The Tiny Recursive Model (TRM; Jolicoeur-Martineau, "Less is More:
-;;; Recursive Reasoning with Tiny Networks", 2025) solves a puzzle given
+;;; Recursive Reasoning with Tiny Networks", 2025) solves a problem given
 ;;; as a sequence of L tokens by refining two states of shape (L, D)
 ;;; with one small network:
 ;;;
-;;;   x  the embedded puzzle tokens, fixed during the recursion
+;;;   x  the embedded problem tokens, fixed during the recursion
 ;;;   y  the current answer, decoded to tokens by an output head
 ;;;   z  a latent reasoning state
 ;;;
@@ -55,11 +55,18 @@
 ;;; vars:, by default the model's own.  Detached recursions pass views
 ;;; of the variables cut from the graph, and evaluation can pass an
 ;;; averaged copy of the parameters with the same names.
+;;;
+;;; The model works on one problem or on a batch of B problems at once.
+;;; A problem is a list of L token ids, and x, y and z have shape (L, D);
+;;; a batch is a list of B such lists, and x, y and z have shape
+;;; (B, L, D).  The problems of a batch do not interact: token mixing
+;;; and attention act within each problem.
 
 (module nanograd-trm
   (
    ;; Configuration
    trm-configuration trm-config? make-trm-config trm-config->alist
+   alist->trm-config
    trm-config-vocab-size trm-config-seq-len trm-config-hidden-dim
    trm-config-n-layers trm-config-n trm-config-T trm-config-n-sup
    trm-config-network trm-config-dtype trm-config-n-heads
@@ -70,7 +77,7 @@
    ;; Model
    make-trm trm? trm-config trm-vars trm-network-spec
    trm-embed trm-initial-state
-   trm-latent-recursion trm-deep-recursion
+   trm-latent-recursion trm-deep-recursion trm-deep-recursion/history
    trm-output-logits trm-halt-logit
    )
 
@@ -87,7 +94,8 @@
    (only nanograd-layer make-dense-spec make-sequential-spec)
    (only nanograd-blocks make-embedding-spec swiglu-hidden-dim)
    (only nanograd-mlp-mixer make-mixer-block-spec)
-   (only nanograd-transformer make-transformer-block-spec make-rope-embedding)
+   (only nanograd-transformer make-transformer-block-spec make-rope-embedding
+         slice-columns)
    (only nanograd-gradient-detach detach)
    )
 
@@ -102,7 +110,7 @@
 
   ;; The configuration of a model:
   ;;   vocab-size   number of token ids
-  ;;   seq-len      L, tokens per puzzle
+  ;;   seq-len      L, tokens per problem
   ;;   hidden-dim   D, width of x, y and z
   ;;   n-layers     blocks in the network
   ;;   n            latent updates per latent recursion
@@ -139,7 +147,7 @@
                            (n-heads 8)
                            (expansion 4)
                            (multiple-of 256))
-    "A model configuration for puzzles of SEQ-LEN tokens with ids below
+    "A model configuration for problems of SEQ-LEN tokens with ids below
      VOCAB-SIZE.  The defaults are the reference values for Sudoku:
      D = 512, two blocks, n = 6, T = 3, N_sup = 16, the MLP-Mixer
      network, and SwiGLU expansion 4 with hidden sizes rounded up to a
@@ -170,6 +178,25 @@
           (n-heads . ,n-heads)
           (expansion . ,expansion)
           (multiple-of . ,multiple-of)))))
+
+  (define (alist->trm-config alist)
+    "The configuration whose trm-config->alist is ALIST."
+    (let ((field (lambda (key)
+                   (let ((entry (assq key alist)))
+                     (unless entry
+                       (error 'alist->trm-config "missing configuration field" key))
+                     (cdr entry)))))
+      (make-trm-config (field 'vocab-size) (field 'seq-len)
+                       hidden-dim: (field 'hidden-dim)
+                       n-layers: (field 'n-layers)
+                       n: (field 'n)
+                       T: (field 'T)
+                       n-sup: (field 'n-sup)
+                       network: (field 'network)
+                       dtype: (field 'dtype)
+                       n-heads: (field 'n-heads)
+                       expansion: (field 'expansion)
+                       multiple-of: (field 'multiple-of))))
 
   (define (config-field config key)
     (cdr (assq key (trm-config->alist config))))
@@ -307,6 +334,7 @@
   (define-operation (trm-initial-state trm . arguments))
   (define-operation (trm-latent-recursion trm . arguments))
   (define-operation (trm-deep-recursion trm . arguments))
+  (define-operation (trm-deep-recursion/history trm . arguments))
   (define-operation (trm-output-logits trm . arguments))
   (define-operation (trm-halt-logit trm . arguments))
 
@@ -326,14 +354,24 @@
      generator when RNG is #f.
 
      Operations (each computing operation accepts vars: to compute with
-     other variables of the same names and shapes):
+     other variables of the same names and shapes).  Shapes are given
+     for one problem; for a batch of B problems each gains a leading
+     axis B, and the halting logits have shape (B).
 
-       (trm-embed trm tokens)            embedded input x, (L, D)
+       (trm-embed trm tokens)            embedded input x, (L, D); TOKENS
+                                         is a list of L ids, or a list
+                                         of B such lists
        (trm-initial-state trm)           y_init and z_init, two (L, D)
-                                         tensors without gradients
+                                         tensors without gradients;
+                                         batch-size: B gives (B, L, D)
        (trm-latent-recursion trm x y z)  new y and z, with gradients
        (trm-deep-recursion trm x y z)    detached y and z, logits (L, V)
                                          and halting logit (1)
+       (trm-deep-recursion/history trm x y z)
+                                         as trm-deep-recursion, with a
+                                         fifth value: the n latent
+                                         states of the last recursion,
+                                         oldest first, with gradients
        (trm-output-logits trm y)         logits (L, V)
        (trm-halt-logit trm y)            halting logit (1); positive
                                          means halt
@@ -374,23 +412,37 @@
 
       ;; z = net(x + y + z), n times; then y = net(y + z).  The sums
       ;; follow the reference order: the injection y + x is added to z.
-      (define (latent-recursion vars x y z)
-        (let loop ((i 0) (z z))
+      ;; The third value lists the n latent states, newest first.
+      (define (latent-recursion* vars x y z)
+        (let loop ((i 0) (z z) (history '()))
           (if (< i n)
-              (loop (+ i 1) (net vars (add z (add y x))))
-              (values (net vars (add y z)) z))))
+              (let ((z (net vars (add z (add y x)))))
+                (loop (+ i 1) z (cons z history)))
+              (values (net vars (add y z)) z history))))
+
+      (define (latent-recursion vars x y z)
+        (let-values (((y z history) (latent-recursion* vars x y z)))
+          (values y z)))
 
       (define (output-logits vars y)
         (output-of lm-head vars y))
 
+      ;; The halting head reads position 0 of each problem: the first
+      ;; row of y (L, D), or the first D columns of y seen as (B, L D).
       (define (halt-logit vars y)
-        (output-of q-head vars (reshape (slice-tensor y 0 1) (list D))))
+        (let ((shape (tensor-shape y)))
+          (if (= (length shape) 2)
+              (output-of q-head vars (reshape (slice-tensor y 0 1) (list D)))
+              (let ((B (car shape)))
+                (reshape (output-of q-head vars
+                                    (slice-columns (reshape y (list B (* L D))) 0 D))
+                         (list B))))))
 
       ;; T - 1 latent recursions on detached variables and inputs, then
       ;; one on VARS.  Frozen variables alone would still let a graph
       ;; grow through x, y or z, so these are detached as well.  With
       ;; T = 1 the live recursion starts from the given y and z.
-      (define (deep-recursion vars x y z)
+      (define (deep-recursion/history vars x y z)
         (let ((frozen (vars-map detach vars))
               (x-detached (detach x)))
           (let loop ((t 1) (y y) (z z))
@@ -398,10 +450,26 @@
                 (let-values (((y z) (latent-recursion frozen x-detached
                                                       (detach y) (detach z))))
                   (loop (+ t 1) y z))
-                (let-values (((y z) (latent-recursion vars x y z)))
+                (let-values (((y z history) (latent-recursion* vars x y z)))
                   (values (detach y) (detach z)
                           (output-logits vars y)
-                          (halt-logit vars y)))))))
+                          (halt-logit vars y)
+                          (reverse history)))))))
+
+      (define (deep-recursion vars x y z)
+        (let-values (((y z logits halt history) (deep-recursion/history vars x y z)))
+          (values y z logits halt)))
+
+      (define (check-tokens tokens)
+        (let ((shape (cond ((tensor? tokens) (tensor-shape tokens))
+                           ((and (pair? tokens) (list? (car tokens)))
+                            (list (length tokens) (length (car tokens))))
+                           (else (list (length tokens))))))
+          (unless (and (<= 1 (length shape) 2)
+                       (= (last shape) L)
+                       (or (not (and (pair? tokens) (list? (car tokens))))
+                           (every (lambda (row) (= (length row) L)) tokens)))
+            (error 'trm-embed "expected one token per position, for each problem" L shape))))
 
       (object
        ((trm? self) #t)
@@ -413,23 +481,26 @@
        ((zero-grad-layer! self) (for-each zero-grad! (tree-leaves (vars-params live-vars))))
 
        ((trm-embed self tokens #!key (vars live-vars))
-        (let ((count (if (tensor? tokens)
-                         (apply * (tensor-shape tokens))
-                         (length tokens))))
-          (unless (= count L)
-            (error 'trm-embed "expected one token per position" L count))
-          (output-of embedding vars tokens)))
+        (check-tokens tokens)
+        (output-of embedding vars tokens))
 
-       ((trm-initial-state self #!key (vars live-vars))
-        (let ((state (vars-state vars)))
-          (values (repeat-rows (tree-ref state '(y-init)) L)
-                  (repeat-rows (tree-ref state '(z-init)) L))))
+       ((trm-initial-state self #!key (vars live-vars) (batch-size #f))
+        (let* ((state (vars-state vars))
+               (shape (if batch-size (list batch-size L D) (list L D)))
+               (initial (lambda (name)
+                          (reshape (repeat-rows (tree-ref state (list name))
+                                                (* (or batch-size 1) L))
+                                   shape))))
+          (values (initial 'y-init) (initial 'z-init))))
 
        ((trm-latent-recursion self x y z #!key (vars live-vars))
         (latent-recursion vars x y z))
 
        ((trm-deep-recursion self x y z #!key (vars live-vars))
         (deep-recursion vars x y z))
+
+       ((trm-deep-recursion/history self x y z #!key (vars live-vars))
+        (deep-recursion/history vars x y z))
 
        ((trm-output-logits self y #!key (vars live-vars))
         (output-logits vars y))

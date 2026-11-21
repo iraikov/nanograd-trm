@@ -31,7 +31,8 @@
     "test-training-utils"
     "test-self-supervised-loss"
     "test-frozen-views"
-    "test-trm"))
+    "test-trm"
+    "test-trm-train"))
 
 ;; The directory holding this script, so that the suite can be run from
 ;; any working directory.

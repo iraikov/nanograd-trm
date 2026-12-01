@@ -2,10 +2,10 @@
 ;;;;
 ;;;; Tests for TRM training and evaluation (nanograd-trm-train):
 ;;;; examples, trainer settings, one training step lowering the loss,
-;;;; supervision-step records, the learning-rate schedule, halting
-;;;; (halted problems leave the batch), the self-supervised terms,
-;;;; evaluation, learning a small task, and checkpoints that continue
-;;;; training exactly.
+;;;; supervision-step records, the gradient monitor, the learning-rate
+;;;; schedule, halting (halted problems leave the batch), the
+;;;; self-supervised terms, evaluation, learning a small task, and
+;;;; checkpoints that continue training exactly.
 
 (import scheme
         (chicken base)
@@ -21,6 +21,7 @@
         nanograd-spec
         nanograd-optimizer
         nanograd-ema
+        (only nanograd-diagnostics make-gradient-monitor get-gradient-history)
         nanograd-trm
         nanograd-trm-train)
 
@@ -160,7 +161,55 @@
                                (<= 0.0 (field r 'exact-accuracy) 1.0)))
                         records))
     (test-assert "gradient norms are positive"
-                 (every (lambda (r) (> (field r 'grad-norm) 0.0)) records))))
+                 (every (lambda (r) (> (field r 'grad-norm) 0.0)) records))
+    (test-assert "halted and solved: at most the halted problems"
+                 (every (lambda (r) (<= 0 (field r 'halted-solved) (field r 'halted))) records))
+    (test-assert "states are normalized: root mean square near 1"
+                 (every (lambda (r) (and (close? (field r 'y-rms) 1.0 0.05)
+                                         (close? (field r 'z-rms) 1.0 0.05)))
+                        records))
+    (test-assert "different problems give different states"
+                 (every (lambda (r) (and (> (field r 'y-spread) 0.0)
+                                         (> (field r 'z-spread) 0.0)))
+                        records))
+    (test-assert "the states change in every step"
+                 (every (lambda (r) (and (> (field r 'y-change) 0.0)
+                                         (> (field r 'z-change) 0.0)))
+                        records)))
+  (let* ((model (make-test-model n-sup: 2))
+         (trainer (make-trm-trainer model learning-rate: 1e-3 ema-decay: #f))
+         (same (list (car batch) (car batch)))
+         (records (trm-train-batch! trainer same)))
+    (test-assert "the same problem twice: no spread between the states"
+                 (every (lambda (r) (and (< (field r 'y-spread) 1e-12)
+                                         (< (field r 'z-spread) 1e-12)))
+                        records))))
+
+(test-group "Gradient Monitor"
+  (let* ((model (make-test-model n-sup: 3))
+         (monitor (make-gradient-monitor))
+         (trainer (make-trm-trainer model learning-rate: 1e-3 ema-decay: #f
+                                    gradient-monitor: monitor))
+         (records (trm-train-batch! trainer batch))
+         (health (lambda (r) (field r 'gradient-health))))
+    (test "one monitor entry per supervision step" 3 (length (get-gradient-history monitor)))
+    (test "entries carry the optimizer step before the update" '(0 1 2)
+          (map (lambda (h) (alist-ref 'step h)) (get-gradient-history monitor)))
+    (test-assert "every record carries its health check" (every health records))
+    (test-assert "global norm as before clipping"
+                 (every (lambda (r)
+                          (close? (field r 'grad-norm)
+                                  (alist-ref 'global-l2-norm (alist-ref 'stats (health r)))
+                                  1e-9))
+                        records))
+    (test "one entry per parameter" (length (parameters model))
+          (length (alist-ref 'layer-stats (alist-ref 'stats (health (car records))))))
+    (test "no monitor, no health check" #f
+          (alist-ref 'gradient-health
+                     (car (trm-train-batch! (make-trm-trainer (make-test-model) ema-decay: #f)
+                                            batch))))
+    (test "the monitor is not a setting" #f
+          (assq 'gradient-monitor (trainer-settings trainer)))))
 
 (test-group "Learning Rate Schedule"
   (let* ((model (make-test-model n-sup: 3))
@@ -259,6 +308,35 @@
 ;;; Self-supervised terms
 ;;; ==================================================================
 
+(test-group "Halting Exploration"
+  ;; With a halting bias of +5 every problem would halt at step 1; with
+  ;; exploration probability 1 each problem first runs to a minimum step
+  ;; drawn from 2 .. N_sup.
+  (let* ((model (make-test-model n-sup: 4))
+         (trainer (make-trm-trainer model ema-decay: #f halt-exploration: 1.0
+                                    rng: (make-rng 21))))
+    (set-halt-bias! model 5.0)
+    (let ((records (trm-train-batch! trainer batch)))
+      (test "nobody halts at step 1" 0 (field (car records) 'halted))
+      (test-assert "at least two steps" (>= (length records) 2))
+      (test "every problem halts by N_sup" 2
+            (apply + (map (lambda (r) (field r 'halted)) records)))
+      (test "the setting is kept" 1.0
+            (alist-ref 'halt-exploration (trainer-settings trainer)))))
+  (let ((steps (lambda (seed)
+                 (let* ((model (make-test-model n-sup: 4))
+                        (trainer (make-trm-trainer model ema-decay: #f halt-exploration: 1.0
+                                                   rng: (make-rng seed))))
+                   (set-halt-bias! model 5.0)
+                   (map (lambda (r) (field r 'halted)) (trm-train-batch! trainer batch))))))
+    (test "the same generator seed draws the same minimum steps" (steps 5) (steps 5)))
+  (let* ((model (make-test-model n-sup: 4))
+         (trainer (make-trm-trainer model ema-decay: #f halt-exploration: 0.0
+                                    rng: (make-rng 21))))
+    (set-halt-bias! model 5.0)
+    (test "probability 0: halting at step 1 as before" 1
+          (length (trm-train-batch! trainer batch)))))
+
 (test-group "Self-Supervised Terms"
   (let* ((model (make-test-model n-sup: 1))
          (trainer (make-trm-trainer model lambda-consistency: 0.5 lambda-smoothness: 0.25
@@ -299,11 +377,57 @@
                             (and (= (length step) 2)
                                  (every (lambda (p) (= (length p) L)) step)))
                           trace)))
+    (test "no confidence unless asked" #f (field result 'confidence))
+    (let* ((asked (trm-evaluate model batch trace?: #t confidence?: #t))
+           (confidence (field asked 'confidence)))
+      (test "confidence: one entry per step" 3 (length confidence))
+      (test-assert "confidence: L values per problem, between 1/V and 1"
+                   (every (lambda (step)
+                            (and (= (length step) 2)
+                                 (every (lambda (p)
+                                          (and (= (length p) L)
+                                               (every (lambda (c)
+                                                        (<= (- (/ 1.0 V) 1e-12) c (+ 1.0 1e-12)))
+                                                      p)))
+                                        step)))
+                          confidence))
+      (test "confidence: the other entries are unchanged"
+            (remove (lambda (e) (memq (car e) '(trace confidence))) result)
+            (remove (lambda (e) (memq (car e) '(trace confidence))) asked)))
     (test "n-sup: limits the steps" 1
           (length (field (trm-evaluate model batch n-sup: 1) 'step-exact-accuracy)))
+    (let ((logits (field result 'halt-logits))
+          (solved (field result 'step-solved)))
+      (test "halting logits: one list per step" 3 (length logits))
+      (test-assert "halting logits: one per problem" (every (lambda (qs) (= 2 (length qs))) logits))
+      (test-assert "halting logits are negative while no problem halts"
+                   (every (lambda (qs) (every negative? qs)) logits))
+      (test "solved flags: one list per step" 3 (length solved))
+      (test "solved flags agree with the exact accuracy per step"
+            (field result 'step-exact-accuracy)
+            (map (lambda (ys) (exact->inexact (/ (count identity ys) 2))) solved)))
+    ;; The halting weight starts at 0, so q is the bias: 1.0 gives
+    ;; p = sigmoid(1) = 0.731 at every step.
+    (set-halt-bias! model 1.0)
+    (test "threshold 0.5: halt at step 1" '(1 1)
+          (field (trm-evaluate model batch) 'halt-steps))
+    (test "threshold 0.7: halt at step 1" '(1 1)
+          (field (trm-evaluate model batch halt-threshold: 0.7) 'halt-steps))
+    (test "threshold 0.9: never halt" '(#f #f)
+          (field (trm-evaluate model batch halt-threshold: 0.9) 'halt-steps))
+    (test "the threshold leaves the halting logits unchanged"
+          (field (trm-evaluate model batch) 'halt-logits)
+          (field (trm-evaluate model batch halt-threshold: 0.9) 'halt-logits))
+    (test-assert "a threshold of 1 is an error"
+                 (raises? (lambda () (trm-evaluate model batch halt-threshold: 1))))
+    (test "logit threshold of 0.5" 0.0 (halt-logit-threshold 0.5))
+    (test-assert "logit threshold of 0.9"
+                 (close? (halt-logit-threshold 0.9) (log 9.0) 1e-12))
     (set-halt-bias! model 5.0)
-    (test "a positive halting logit gives halting step 1" '(1 1)
-          (field (trm-evaluate model batch) 'halt-steps)))
+    (let ((halting (trm-evaluate model batch)))
+      (test "a positive halting logit gives halting step 1" '(1 1) (field halting 'halt-steps))
+      (test-assert "and positive logits at every step"
+                   (every (lambda (qs) (every positive? qs)) (field halting 'halt-logits)))))
 
   (let* ((model (make-test-model n-sup: 2))
          (trainer (make-trm-trainer model learning-rate: 1e-2 ema-decay: 0.5)))
@@ -333,6 +457,28 @@
 ;;; ==================================================================
 ;;; Checkpoints
 ;;; ==================================================================
+
+(test-group "Checkpoints with Halting Exploration"
+  (let* ((file "test-trm-train-exploration.cbor")
+         (model (make-test-model n-sup: 3 dtype: 'f32 seed: 12))
+         (trainer (make-trm-trainer model learning-rate: 1e-2 ema-decay: 0.9
+                                    halt-exploration: 0.5 rng: (make-rng 8))))
+    (trm-train-batch! trainer batch)
+    (save-trm-checkpoint file trainer)
+    (let-values (((loaded extra) (load-trm-checkpoint file)))
+      (let* ((monitor (make-gradient-monitor))
+             (monitored (let-values (((t e) (load-trm-checkpoint file gradient-monitor: monitor)))
+                          t)))
+        (test-assert "a loaded trainer records into the monitor it is given"
+                     (begin (trm-train-batch! monitored batch)
+                            (pair? (get-gradient-history monitor)))))
+      (test "exploration setting restored" 0.5
+            (alist-ref 'halt-exploration (trainer-settings loaded)))
+      (test-assert "generator restored" (trainer-rng loaded))
+      (test "training continues exactly, exploration draws included"
+            (map (lambda (k) (trm-train-batch! trainer batch)) (iota 3))
+            (map (lambda (k) (trm-train-batch! loaded batch)) (iota 3))))
+    (delete-file* file)))
 
 (test-group "Checkpoints"
   (let* ((file "test-trm-train-checkpoint.cbor")
@@ -380,6 +526,29 @@
     (let-values (((loaded extra) (load-trm-checkpoint file schedule: schedule)))
       (test "with the schedule it loads" (trainer-step trainer) (trainer-step loaded))
       (test-assert "no extra data" (null? extra)))
+    (delete-file* file))
+
+  (let* ((file "test-trm-train-overrides.cbor")
+         (trainer (make-trm-trainer (make-test-model n-sup: 1) learning-rate: 1e-2
+                                    total-steps: 2)))
+    (trm-train-batch! trainer batch)
+    (trm-train-batch! trainer batch)
+    (save-trm-checkpoint file trainer)
+    (let-values (((kept e1) (load-trm-checkpoint file))
+                 ((extended e2) (load-trm-checkpoint file overrides: '((total-steps . 4)))))
+      (test "the saved decay has ended" 0.0
+            (field (last (trm-train-batch! kept batch)) 'learning-rate))
+      (test "an extended decay continues at its midpoint" 5e-3
+            (field (last (trm-train-batch! extended batch)) 'learning-rate))
+      (test "the step count is kept" (trainer-step trainer) (- (trainer-step extended) 1)))
+    (test-assert "an unknown setting is rejected"
+                 (raises? (lambda () (load-trm-checkpoint file overrides: '((no-such . 1))))))
+    (test-assert "custom-schedule cannot be overridden"
+                 (raises? (lambda ()
+                            (load-trm-checkpoint file overrides: '((custom-schedule . #t))))))
+    (delete-file* file))
+
+  (let ((file "test-trm-train-checkpoint.cbor"))
     (write-cbor-file file '((format . something-else)))
     (test-assert "another kind of file is rejected"
                  (raises? (lambda () (load-trm-checkpoint file))))

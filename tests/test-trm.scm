@@ -2,9 +2,9 @@
 ;;;;
 ;;;; Tests for the Tiny Recursive Model (nanograd-trm): configuration,
 ;;;; variables, shapes, the parameter count, gradients through the last
-;;;; latent recursion only, the detached path, determinism, and the
-;;;; frozen and live paths, for both the MLP-Mixer and the attention
-;;;; networks.
+;;;; latent recursion only, the detached path, determinism, the frozen
+;;;; and live paths, for both the MLP-Mixer and the attention networks,
+;;;; the residual scale with its calibration, and the recursion gain.
 
 (import scheme
         (chicken base)
@@ -12,6 +12,7 @@
         (chicken condition)
         (chicken format)
         (chicken random)
+        (chicken string)
         (srfi 1)
         (srfi 4)
         test
@@ -441,6 +442,9 @@
     (test "alist->trm-config inverts trm-config->alist"
           (trm-config->alist config)
           (trm-config->alist (alist->trm-config (trm-config->alist config))))
+    (test "a missing residual scale is 1.0" 1.0
+          (trm-config-residual-scale
+           (alist->trm-config (alist-delete 'residual-scale (trm-config->alist config)))))
     (test-assert "a missing field is an error"
                  (raises? (lambda ()
                             (alist->trm-config (alist-delete 'n-sup
@@ -525,5 +529,111 @@
                           (< (max-difference batch-grads (grads)) 1e-10))
              (zero-grad-layer! trm)))))))
  '(mixer attention))
+
+
+;;; ==================================================================
+;;; Residual scale
+;;; ==================================================================
+
+(define (scaled-config network scale)
+  (make-trm-config V L hidden-dim: D n-layers: 2 n: 2 T: 3 n-sup: 2
+                   network: network dtype: 'f64 n-heads: 2 multiple-of: 8
+                   residual-scale: scale))
+
+(define (named-params trm)
+  (map (lambda (e) (cons (path->string (car e)) (data->list (cdr e))))
+       (tree-paths (vars-params (trm-vars trm)))))
+
+(define (output-projection? name)
+  (and (substring-index "net/" name)
+       (or (substring-index "/w2/" name) (substring-index "/wo/" name))))
+
+(define problems '((1 0 3 2) (4 2 0 1) (0 0 2 3)))
+
+(test-group "Residual Scale"
+  (test "the default is the reference initialization" 1.0
+        (trm-config-residual-scale (make-test-config 'mixer)))
+  (test-assert "zero is an error" (raises? (lambda () (scaled-config 'mixer 0))))
+  (test-assert "a negative scale is an error" (raises? (lambda () (scaled-config 'mixer -0.5))))
+  (test-assert "another symbol is an error" (raises? (lambda () (scaled-config 'mixer 'fixed))))
+  (for-each
+   (lambda (network)
+     (let ((plain (named-params (make-trm (scaled-config network 1.0) rng: (make-rng 3))))
+           (scaled (named-params (make-trm (scaled-config network 0.25) rng: (make-rng 3)))))
+       ;; Two per block: token and channel mixing, or attention and SwiGLU.
+       (test (format #f "~A: two output projections per block" network)
+             4
+             (count (lambda (p) (output-projection? (car p))) plain))
+       (test-assert (format #f "~A: output projections scaled" network)
+                    (every (lambda (p q)
+                             (or (not (output-projection? (car p)))
+                                 (every (lambda (a b) (< (abs (- (* 0.25 a) b)) 1e-15))
+                                        (cdr p) (cdr q))))
+                           plain scaled))
+       (test (format #f "~A: other parameters unchanged" network)
+             (remove (lambda (p) (output-projection? (car p))) plain)
+             (remove (lambda (p) (output-projection? (car p))) scaled))))
+   '(mixer attention))
+  (let* ((config (scaled-config 'mixer 0.5))
+         (model (make-trm config rng: (make-rng 3)))
+         (loaded (make-trm config vars: (trm-vars model))))
+    (test "given variables are not scaled again" (named-params model) (named-params loaded))))
+
+(test-group "Calibration"
+  (let* ((auto (make-trm (scaled-config 'mixer 'auto) rng: (make-rng 3) calibration-target: 2.0))
+         (scale (trm-config-residual-scale (trm-config auto)))
+         (gain (lambda (trm) (last (trm-recursion-gain trm problems)))))
+    (test-assert "the configuration holds the number found"
+                 (and (real? scale) (< 0 scale 1)))
+    (test-assert "two significant digits"
+                 (< (abs (- (* scale 100) (round (* scale 100)))) 1e-9))
+    (test "the same number and seed give the same model"
+          (named-params auto)
+          (named-params (make-trm (scaled-config 'mixer scale) rng: (make-rng 3))))
+    (test-assert "the unscaled model amplifies more"
+                 (> (gain (make-trm (scaled-config 'mixer 1.0) rng: (make-rng 3))) (gain auto)))
+    (test "a target the unscaled model meets keeps 1.0" 1.0
+          (trm-config-residual-scale
+           (trm-config (make-trm (scaled-config 'mixer 'auto) rng: (make-rng 3)
+                                 calibration-target: 1e6))))
+    (test-assert "a higher target gives a larger scale"
+                 (let ((higher (trm-config-residual-scale
+                                (trm-config (make-trm (scaled-config 'mixer 'auto)
+                                                      rng: (make-rng 3)
+                                                      calibration-target: 20.0)))))
+                   (and (< scale higher) (<= higher 1))))
+    (test "last is the step N_sup"
+          scale
+          (trm-config-residual-scale
+           (trm-config (make-trm (scaled-config 'mixer 'auto) rng: (make-rng 3)
+                                 calibration-target: 2.0
+                                 calibration-step: (trm-config-n-sup (scaled-config 'mixer 1.0))))))
+    (test-assert "an unreachable target is an error"
+                 (raises? (lambda () (make-trm (scaled-config 'mixer 'auto) rng: (make-rng 3)
+                                               calibration-target: 1e-3))))
+    (test "auto is kept when variables are given" 'auto
+          (trm-config-residual-scale
+           (trm-config (make-trm (scaled-config 'mixer 'auto) vars: (trm-vars auto)))))))
+
+;;; ==================================================================
+;;; Recursion gain
+;;; ==================================================================
+
+(test-group "Recursion Gain"
+  (let* ((model (make-test-trm 'mixer))
+         (gains (trm-recursion-gain model problems)))
+    (test "one gain per supervision step" 2 (length gains))
+    (test-assert "gains are positive" (every positive? gains))
+    (test "the same seed gives the same gains" gains (trm-recursion-gain model problems))
+    (test "the model's own variables are the default"
+          gains (trm-recursion-gain model problems vars: (trm-vars model)))
+    (test "steps as asked" 1 (length (trm-recursion-gain model problems n-sup: 1)))
+    ;; In the linear regime the gain does not depend on the size of the change.
+    (test-assert "independent of a small enough change"
+                 (let ((a (car (trm-recursion-gain model problems eps: 1e-6 n-sup: 1)))
+                       (b (car (trm-recursion-gain model problems eps: 1e-7 n-sup: 1))))
+                   (< (abs (- a b)) (* 0.01 a))))
+    (test-assert "no gradient graph on the parameters"
+                 (every zero-or-no-grad? (parameters model)))))
 
 (test-exit)

@@ -8,7 +8,7 @@
  (category math)
 
  ; A list of eggs nanograd-trm depends on.
- (dependencies srfi-1 yasos blas cbor datatype
+ (dependencies srfi-1 srfi-69 yasos blas cbor datatype matchable tabular exact-cover statistics
                nanograd nanograd-components)
 
  (author "Ivan Raikov")
@@ -24,10 +24,20 @@
              (extension nanograd-trm (source "trm.scm")
                         (component-dependencies nanograd-gradient-detach)
                         (csc-options "-O3" "-d1"))
+             (extension nanograd-trm-am (source "trm-am.scm")
+                        (component-dependencies nanograd-trm)
+                        (csc-options "-O3" "-d1"))
              (extension nanograd-trm-train (source "trm-train.scm")
-                        (component-dependencies nanograd-trm nanograd-ema
+                        (component-dependencies nanograd-trm nanograd-trm-am nanograd-ema
                                                 nanograd-self-supervised-losses
                                                 nanograd-gradient-detach)
+                        (csc-options "-O3" "-d1"))
+             (extension nanograd-trm-sudoku (source "sudoku.scm")
+                        (component-dependencies nanograd-trm-train)
+                        (csc-options "-O3" "-d1"))
+             (extension nanograd-trm-analysis (source "analysis.scm")
+                        (component-dependencies nanograd-trm nanograd-trm-train
+                                                nanograd-trm-sudoku)
                         (csc-options "-O3" "-d1"))
              )
 

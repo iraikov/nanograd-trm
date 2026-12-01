@@ -48,11 +48,11 @@
    ;; Trainer
    make-trm-trainer trm-trainer?
    trainer-model trainer-optimizer trainer-ema trainer-step
-   trainer-settings trainer-eval-vars
+   trainer-settings trainer-eval-vars trainer-rng
    trm-train-batch!
 
    ;; Evaluation
-   trm-evaluate
+   trm-evaluate halt-logit-threshold
 
    ;; Checkpoints
    save-trm-checkpoint load-trm-checkpoint
@@ -77,7 +77,10 @@
    (only nanograd-ema make-ema ema-update! ema-get-params)
    (only nanograd-self-supervised-losses consistency-loss smoothness-loss)
    (only nanograd-gradient-detach detach)
+   (only nanograd-diagnostics record-step!)
    nanograd-trm
+   (only nanograd-trm-am make-trm-train-function trm-am-train-step
+         trm-am-eval-function trm-am-deep-recursion)
    )
 
   ;;; ==================================================================
@@ -158,6 +161,37 @@
           (loop (cdr indices) (+ i 1))))
       (make-base-tensor out (cons (length indices) (cdr shape)) dtype #f)))
 
+  (define (state-statistics t previous)
+    "Three root mean squares of the state T, a tensor whose first axis
+     runs over B problems: of its entries; of their deviations from the
+     mean over the problems, which is 0 when the state does not depend
+     on the problem; and of its change from PREVIOUS, a state of the same
+     shape.  Returned as three values."
+    (let* ((shape (tensor-shape t))
+           (B (car shape))
+           (m (apply * (cdr shape)))
+           (n (* B m))
+           (ref (lambda (u)
+                  (let ((v (tensor-data u)))
+                    (case (tensor-dtype u)
+                      ((f32) (lambda (i) (f32vector-ref v i)))
+                      ((f64) (lambda (i) (f64vector-ref v i)))))))
+           (x (ref t))
+           (p (ref previous))
+           (means (make-f64vector m 0.0)))
+      (do ((i 0 (+ i 1))) ((= i n))
+        (let ((j (modulo i m)))
+          (f64vector-set! means j (+ (f64vector-ref means j) (/ (x i) B)))))
+      (let loop ((i 0) (squares 0.0) (deviations 0.0) (changes 0.0))
+        (if (= i n)
+            (let ((root (lambda (sum) (if (zero? n) 0.0 (sqrt (/ sum n))))))
+              (values (root squares) (root deviations) (root changes)))
+            (let ((xi (x i)))
+              (loop (+ i 1)
+                    (+ squares (* xi xi))
+                    (let ((d (- xi (f64vector-ref means (modulo i m))))) (+ deviations (* d d)))
+                    (let ((c (- xi (p i)))) (+ changes (* c c)))))))))
+
   (define (predictions logits)
     "The most likely token at every position of LOGITS (B, L, V), as a
      list of B lists of L token ids.  Ties go to the smaller id."
@@ -182,6 +216,33 @@
                        (loop (+ v 1) v (ref data (+ off v))))
                       (else (loop (+ v 1) best best-value)))))))))))
 
+  (define (confidences logits)
+    "The probability of the most likely token at every position of LOGITS
+     (B, L, V) under the softmax over the V tokens, as a list of B lists
+     of L numbers.  It lies between 1/V and 1."
+    (let* ((shape (tensor-shape logits))
+           (B (car shape))
+           (L (cadr shape))
+           (V (caddr shape))
+           (data (tensor-data logits))
+           (ref (case (tensor-dtype logits)
+                  ((f32) f32vector-ref)
+                  ((f64) f64vector-ref))))
+      (list-tabulate
+       B
+       (lambda (b)
+         (list-tabulate
+          L
+          (lambda (l)
+            (let* ((off (* (+ (* b L) l) V))
+                   (best (let loop ((v 1) (best (ref data off)))
+                           (if (= v V) best (loop (+ v 1) (max best (ref data (+ off v))))))))
+              ;; softmax of the largest logit: 1 / sum_v exp(l_v - l_max)
+              (let loop ((v 0) (sum 0.0))
+                (if (= v V)
+                    (/ 1.0 sum)
+                    (loop (+ v 1) (+ sum (exp (- (ref data (+ off v)) best)))))))))))))
+
   (define (position-weights example)
     (or (trm-example-mask example)
         (make-list (length (trm-example-tokens example)) 1)))
@@ -200,6 +261,16 @@
 
   (define (ratio a b) (if (zero? b) 0.0 (exact->inexact (/ a b))))
 
+  (define (batch-score examples predicted)
+    "Scores the problems EXAMPLES against their PREDICTED tokens: three
+     values, the counted positions, those predicted correctly, and per
+     problem 1 if all its counted positions are correct, else 0."
+    (let loop ((es examples) (ps predicted) (counted 0) (correct 0) (solved '()))
+      (if (pair? es)
+          (let-values (((c k all?) (score (car es) (car ps))))
+            (loop (cdr es) (cdr ps) (+ counted c) (+ correct k) (cons (if all? 1 0) solved)))
+          (values counted correct (reverse solved)))))
+
   ;;; ==================================================================
   ;;; Trainer
   ;;; ==================================================================
@@ -210,6 +281,7 @@
   (define-operation (trainer-ema trainer))
   (define-operation (trainer-step trainer))
   (define-operation (trainer-settings trainer))
+  (define-operation (trainer-rng trainer))
   (define-operation (trainer-eval-vars trainer))
   (define-operation (trm-train-batch! trainer examples))
 
@@ -235,9 +307,13 @@
                             (max-grad-norm 1.0)
                             (ema-decay 0.999)
                             (halt-loss-weight 1.0)
+                            (halt-exploration 0.0)
+                            (rng #f)
                             (lambda-consistency 0.0)
                             (lambda-smoothness 0.0)
-                            (initial-step 0))
+                            (gradient-monitor #f)
+                            (initial-step 0)
+                            (backend 'strict))
     "A trainer for the TRM MODEL (from make-trm).
 
      The learning rate at optimizer step k (counted from 0) is
@@ -254,6 +330,31 @@
      INITIAL-STEP is the optimizer step count to start from, used when
      resuming from a checkpoint.
 
+     BACKEND 'strict runs each supervision step on nanograd's strict
+     tensors.  BACKEND 'am runs it as a compiled program (nanograd-trm-am):
+     the same loss and gradients, computed by an SSA program on the
+     array-morphisms backends registered, compiled once for each batch
+     size the batch runs at (active problems padded to a power of two, at
+     most the batch's size).  The halting target is then computed in the
+     program, where a tie for the largest logit counts as correct; the
+     statistics of the records are computed as on the strict path.  The
+     'am backend does not support the consistency and smoothness terms.
+
+     GRADIENT-MONITOR, when given, is a gradient monitor of
+     nanograd-diagnostics (make-gradient-monitor).  It records the
+     gradients of every supervision step before clipping, and each
+     step record then carries the health check of that step.  The
+     monitor is not part of the trainer's settings or checkpoints.
+
+     Halting exploration: a problem leaves the batch when its halting
+     logit is positive and it has had at least its minimum number of
+     steps.  The minimum is 1, except that with probability
+     HALT-EXPLORATION it is drawn uniformly from 2 .. N_sup, once per
+     problem and batch, from the generator RNG (from make-rng; #f:
+     CHICKEN's global generator).  Without exploration a model that
+     halts early is never trained on its later steps, and its answers
+     can drift when all N_sup steps are run at evaluation.
+
      Operations:
        (trm-train-batch! trainer examples)
            trains on the list of trm-example records EXAMPLES, which
@@ -267,20 +368,39 @@
                                     model's variables with the EMA
                                     parameters, or the model's own
                                     variables without EMA
+       (trainer-rng trainer)        the generator for halting
+                                    exploration (#f: the global one)
 
      Each supervision step record is an association list with the keys
        supervision-step  s, from 1
        active            problems that took part in the step
-       halted            of these, problems whose halting logit was
-                         positive; they leave the batch
+       halted            of these, problems that leave the batch:
+                         halting logit positive and minimum steps done
+       halted-solved     of the halted problems, those whose answer is
+                         right (the halting target of the step)
        loss ce halt-loss consistency smoothness
                          the loss and its unweighted parts
        cell-accuracy exact-accuracy
                          over the active problems, before the update
        grad-norm         global gradient norm before clipping
-       learning-rate     the learning rate of the update"
+       learning-rate     the learning rate of the update
+       y-rms z-rms       root mean square of the entries of the answer
+                         and latent states the step passes on
+       y-spread z-spread root mean square of their deviations from the
+                         mean over the active problems (0: the state does
+                         not depend on the problem)
+       y-change z-change root mean square of their change in the step
+       gradient-health   with a gradient monitor: the result of its
+                         record-step! (healthy?, issues, and stats with
+                         the norms of each parameter, in the order of
+                         (parameters model))"
     (unless (trm? model)
       (error 'make-trm-trainer "not a TRM model" model))
+    (unless (memq backend '(strict am))
+      (error 'make-trm-trainer "backend must be strict or am" backend))
+    (when (and (eq? backend 'am) (or (> lambda-consistency 0) (> lambda-smoothness 0)))
+      (error 'make-trm-trainer
+             "the am backend does not support the consistency and smoothness losses"))
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
@@ -311,11 +431,16 @@
                        (max-grad-norm . ,max-grad-norm)
                        (ema-decay . ,ema-decay)
                        (halt-loss-weight . ,halt-loss-weight)
+                       (halt-exploration . ,halt-exploration)
                        (lambda-consistency . ,lambda-consistency)
-                       (lambda-smoothness . ,lambda-smoothness))))
+                       (lambda-smoothness . ,lambda-smoothness)
+                       (backend . ,backend)))
+           ;; The compiled supervision step of the am backend, made on
+           ;; first use.
+           (am-step #f))
 
-      ;; The loss of one supervision step over the problems EXAMPLES, and
-      ;; the step's statistics.  Each problem's cross-entropy is the
+      ;; The loss of one supervision step over the problems EXAMPLES, the
+      ;; step's statistics, and per problem 1 if it is solved, else 0.  Each problem's cross-entropy is the
       ;; weighted mean over its positions; the batch takes the mean
       ;; over problems.  This is one weighted sum over all rows of the
       ;; (B L, V) logits, with row weight w / (sum of the problem's
@@ -362,7 +487,8 @@
                             (consistency . ,(if consistency (scalar-value consistency) 0.0))
                             (smoothness . ,(if smoothness (scalar-value smoothness) 0.0))
                             (cell-accuracy . ,(ratio correct counted))
-                            (exact-accuracy . ,(ratio (apply + solved) B)))))))))
+                            (exact-accuracy . ,(ratio (apply + solved) B)))
+                          solved))))))
 
       ;; Clips, steps the optimizer and the EMA, clears the gradients.
       ;; Returns the gradient norm before clipping and the learning rate.
@@ -378,6 +504,48 @@
           (set! step (+ step 1))
           (values norm lr)))
 
+      (define (minimum-halt-step)
+        ;; 1, or with probability halt-exploration a step from 2 .. N_sup.
+        (if (and (> halt-exploration 0) (> n-sup 1)
+                 (< (rng-uniform rng) halt-exploration))
+            (+ 2 (min (- n-sup 2) (inexact->exact (floor (* (- n-sup 1) (rng-uniform rng))))))
+            1))
+
+      ;; One supervision step on the problems ACTIVE with the states Y and
+      ;; Z, leaving the gradients in the parameters.  Returns the next
+      ;; states, the halting logits, the step's statistics and per
+      ;; problem 1 if it is solved, else 0.  LARGEST is the size of the
+      ;; batch, the largest size the am backend pads to.
+      (define (supervision-step! active y z largest)
+        (case backend
+          ((strict)
+           (let-values (((y-next z-next logits q history)
+                         (trm-deep-recursion/history
+                          model (trm-embed model (map trm-example-tokens active)) y z)))
+             (let-values (((loss stats solved) (supervision-loss active logits q history)))
+               (backward! loss)
+               (values y-next z-next q stats solved))))
+          ((am)
+           (unless am-step
+             (set! am-step (make-trm-train-function model halt-loss-weight: halt-loss-weight)))
+           (let* ((out (trm-am-train-step am-step model
+                                          (map trm-example-tokens active)
+                                          (map trm-example-targets active)
+                                          (map position-weights active)
+                                          y z largest: largest))
+                  (value (lambda (name) (scalar-value (cdr (assq name out))))))
+             (let-values (((counted correct solved)
+                           (batch-score active (predictions (cdr (assq 'logits out))))))
+               (values (cdr (assq 'y out)) (cdr (assq 'z out)) (cdr (assq 'q out))
+                       `((loss . ,(value 'loss))
+                         (ce . ,(value 'ce))
+                         (halt-loss . ,(value 'halt-loss))
+                         (consistency . 0.0)
+                         (smoothness . 0.0)
+                         (cell-accuracy . ,(ratio correct counted))
+                         (exact-accuracy . ,(ratio (apply + solved) (length active))))
+                       solved))))))
+
       (define (train-batch! examples)
         (for-each (lambda (e)
                     (unless (trm-example? e)
@@ -387,17 +555,20 @@
                              (length (trm-example-tokens e)) L)))
                   examples)
         (let-values (((y0 z0) (trm-initial-state model batch-size: (length examples))))
-          (let loop ((s 1) (active examples) (y y0) (z z0) (records '()))
+          (let loop ((s 1) (active examples) (y y0) (z z0) (records '())
+                     (min-steps (map (lambda (e) (minimum-halt-step)) examples)))
             (if (or (> s n-sup) (null? active))
                 (reverse records)
-                (let-values (((y-next z-next logits q history)
-                              (trm-deep-recursion/history
-                               model (trm-embed model (map trm-example-tokens active)) y z)))
-                  (let-values (((loss stats) (supervision-loss active logits q history)))
-                    (backward! loss)
-                    (let*-values (((norm lr) (update!))
-                                  ((halts) (map positive?
-                                                (dtype-vector->list dtype (tensor-data q))))
+                (let-values (((y-next z-next q stats solved)
+                              (supervision-step! active y z (length examples))))
+                  (let-values (((y-rms y-spread y-change) (state-statistics y-next y))
+                               ((z-rms z-spread z-change) (state-statistics z-next z)))
+                    (let*-values (((health) (and gradient-monitor
+                                                 (record-step! gradient-monitor step params)))
+                                  ((norm lr) (update!))
+                                  ((halts) (map (lambda (q m) (and (positive? q) (>= s m)))
+                                                (dtype-vector->list dtype (tensor-data q))
+                                                min-steps))
                                   ((keep) (filter-map (lambda (h i) (and (not h) i))
                                                       halts (iota (length active)))))
                       (loop (+ s 1)
@@ -406,11 +577,18 @@
                             (select-examples z-next keep)
                             (cons (append `((supervision-step . ,s)
                                             (active . ,(length active))
-                                            (halted . ,(count identity halts)))
+                                            (halted . ,(count identity halts))
+                                            (halted-solved
+                                             . ,(count (lambda (h k) (and h (= k 1))) halts solved)))
                                           stats
                                           `((grad-norm . ,norm)
-                                            (learning-rate . ,lr)))
-                                  records)))))))))
+                                            (learning-rate . ,lr)
+                                            (y-rms . ,y-rms) (z-rms . ,z-rms)
+                                            (y-spread . ,y-spread) (z-spread . ,z-spread)
+                                            (y-change . ,y-change) (z-change . ,z-change))
+                                          (if health `((gradient-health . ,health)) '()))
+                                  records)
+                            (filter-map (lambda (h m) (and (not h) m)) halts min-steps)))))))))
 
       (object
        ((trm-trainer? self) #t)
@@ -420,18 +598,38 @@
        ((trainer-step self) step)
        ((trainer-settings self) settings)
        ((trainer-eval-vars self) eval-vars)
+       ((trainer-rng self) rng)
        ((trm-train-batch! self examples) (train-batch! examples)))))
 
   ;;; ==================================================================
   ;;; Evaluation
   ;;; ==================================================================
 
-  (define (trm-evaluate model examples #!key (vars #f) (n-sup #f) (trace? #f))
+  (define (halt-logit-threshold probability)
+    "The halting logit above which a problem halts when it must be
+     solved with more than PROBABILITY (between 0 and 1, exclusive):
+     log(p / (1 - p)), 0 for 0.5."
+    (unless (and (real? probability) (< 0 probability 1))
+      (error 'halt-logit-threshold "the halting threshold must lie between 0 and 1"
+             probability))
+    (if (= probability 0.5) 0.0 (log (/ probability (- 1 probability)))))
+
+  (define (trm-evaluate model examples #!key (vars #f) (n-sup #f) (trace? #f)
+                        (confidence? #f) (halt-threshold 0.5) (backend 'strict))
     "Evaluates MODEL on the list of trm-example records EXAMPLES as one
      batch, with the variables VARS (default the model's own; pass
      (trainer-eval-vars trainer) for the EMA parameters).  Every problem
      runs all N-SUP supervision steps (default the configuration's
      N_sup), whatever its halting logit, and no gradient graph is built.
+
+     BACKEND 'am runs each deep recursion as a compiled program
+     (nanograd-trm-am), compiled once per model and number of problems;
+     'strict (the default) runs it on strict tensors.
+
+     A problem halts at the first step whose halting probability
+     sigmoid(q) exceeds HALT-THRESHOLD; the default 0.5 is the rule of
+     training, q > 0.  A higher threshold trades more steps for fewer
+     problems halted before they are solved.
 
      Returns an association list:
        cell-accuracy        counted positions predicted correctly after
@@ -443,16 +641,33 @@
                             the step where it would have halted (the
                             last step when it never would)
        halt-steps           per problem, the first step whose halting
-                            logit is positive, or #f
+                            probability exceeds HALT-THRESHOLD, or #f
        step-exact-accuracy  exact accuracy after each step, in order
+       halt-logits          the halting logit of every problem after each
+                            step: a list over steps of lists over problems
+       step-solved          whether each problem is solved after each step,
+                            in the same layout
        trace                with TRACE? true, the predicted tokens after
                             each step: a list over steps of lists over
-                            problems; otherwise #f"
+                            problems; otherwise #f
+       confidence           with CONFIDENCE? true, the probability of each
+                            predicted token after each step (its softmax
+                            over the vocabulary), in the layout of trace;
+                            otherwise #f"
+    (unless (memq backend '(strict am))
+      (error 'trm-evaluate "backend must be strict or am" backend))
     (let* ((config (trm-config model))
            (n-sup (or n-sup (trm-config-n-sup config)))
+           (q-threshold (halt-logit-threshold halt-threshold))
            (frozen (vars-map detach (or vars (trm-vars model))))
            (B (length examples))
-           (x (trm-embed model (map trm-example-tokens examples) vars: frozen))
+           (token-lists (map trm-example-tokens examples))
+           (x (and (eq? backend 'strict) (trm-embed model token-lists vars: frozen)))
+           (am-eval (and (eq? backend 'am) (trm-am-eval-function model)))
+           (recursion (lambda (y z)
+                        (if am-eval
+                            (trm-am-deep-recursion am-eval (or vars (trm-vars model)) token-lists y z)
+                            (trm-deep-recursion model x y z vars: frozen))))
            (exact (lambda (predicted)
                     (map (lambda (e p)
                            (let-values (((c k all?) (score e p))) all?))
@@ -463,6 +678,9 @@
                    (halt-exact (make-list B #f))
                    (step-accuracy '())
                    (trace '())
+                   (confidence '())
+                   (logits-by-step '())
+                   (solved-by-step '())
                    (last-predicted #f))
           (if (> s n-sup)
               (let ((final-exact (exact last-predicted)))
@@ -479,12 +697,15 @@
                                    B))
                         (halt-steps . ,halt-steps)
                         (step-exact-accuracy . ,(reverse step-accuracy))
-                        (trace . ,(and trace? (reverse trace)))))))
-              (let-values (((y z logits q) (trm-deep-recursion model x y z vars: frozen)))
+                        (halt-logits . ,(reverse logits-by-step))
+                        (step-solved . ,(reverse solved-by-step))
+                        (trace . ,(and trace? (reverse trace)))
+                        (confidence . ,(and confidence? (reverse confidence)))))))
+              (let-values (((y z logits q) (recursion y z)))
                 (let* ((predicted (predictions logits))
                        (exact-now (exact predicted))
-                       (halting (map positive? (dtype-vector->list (tensor-dtype q)
-                                                                   (tensor-data q))))
+                       (q-values (dtype-vector->list (tensor-dtype q) (tensor-data q)))
+                       (halting (map (lambda (q) (> q q-threshold)) q-values))
                        (first-halt? (map (lambda (h prev) (and h (not prev)))
                                          halting halt-steps)))
                   (loop (+ s 1) y z
@@ -493,6 +714,9 @@
                              first-halt? halt-exact exact-now)
                         (cons (ratio (count identity exact-now) B) step-accuracy)
                         (if trace? (cons predicted trace) trace)
+                        (if confidence? (cons (confidences logits) confidence) confidence)
+                        (cons q-values logits-by-step)
+                        (cons exact-now solved-by-step)
                         predicted))))))))
 
   ;;; ==================================================================
@@ -509,8 +733,8 @@
   (define (save-trm-checkpoint filepath trainer #!key (extra '()))
     "Writes the state of TRAINER and its model to FILEPATH as one CBOR
      data item: the configuration, the variables, the EMA parameters,
-     the optimizer state and moments, and the trainer's settings and
-     step count.  EXTRA is any further CBOR-serializable data to keep
+     the optimizer state and moments, the trainer's settings and step
+     count, and the state of its halting-exploration generator.  EXTRA is any further CBOR-serializable data to keep
      with them, such as a random seed or a position in the data."
     (let ((model (trainer-model trainer))
           (optimizer (trainer-optimizer trainer))
@@ -524,14 +748,22 @@
          (ema . ,(and ema (vars->serializable (ema-params-vars model ema))))
          (optimizer . ,(optimizer->serializable optimizer))
          (trainer . ((step . ,(trainer-step trainer))
-                     (settings . ,(trainer-settings trainer))))
+                     (settings . ,(trainer-settings trainer))
+                     (rng . ,(and (trainer-rng trainer) (rng-state (trainer-rng trainer))))))
          (extra . ,extra)))))
 
-  (define (load-trm-checkpoint filepath #!key (schedule #f))
+  (define (load-trm-checkpoint filepath #!key (schedule #f) (gradient-monitor #f)
+                               (overrides '()))
     "Reads a checkpoint written by save-trm-checkpoint and returns two
      values: a trainer in the saved state, whose model is
      (trainer-model trainer), and the extra data.  A trainer that used
-     its own learning-rate schedule needs it again as SCHEDULE."
+     its own learning-rate schedule needs it again as SCHEDULE.  The
+     trainer records its gradients in GRADIENT-MONITOR when given.
+     OVERRIDES is an association list of trainer settings that replace
+     the saved ones, for example ((total-steps . 16000)) to extend the
+     cosine decay of a run that is trained further, or ((backend . am))
+     to continue it on compiled supervision steps; the step count, the
+     optimizer state and the EMA are kept."
     (let* ((ckpt (read-checkpoint filepath
                                   format: trm-checkpoint-format
                                   version: trm-checkpoint-version))
@@ -540,7 +772,21 @@
            (model (make-trm config vars: (serializable->vars (checkpoint-ref ckpt 'variables)
                                                              template)))
            (trainer-data (checkpoint-ref ckpt 'trainer))
-           (settings (checkpoint-ref trainer-data 'settings))
+           (saved (checkpoint-ref trainer-data 'settings))
+           (settings (begin
+                       (for-each (lambda (entry)
+                                   ;; backend may be given for checkpoints
+                                   ;; saved before it was a setting.
+                                   (unless (or (eq? (car entry) 'backend)
+                                               (and (assq (car entry) saved)
+                                                    (not (eq? (car entry) 'custom-schedule))))
+                                     (error 'load-trm-checkpoint
+                                            "not a trainer setting" (car entry))))
+                                 overrides)
+                       (map (lambda (entry) (or (assq (car entry) overrides) entry))
+                            (if (and (assq 'backend overrides) (not (assq 'backend saved)))
+                                (cons '(backend . strict) saved)
+                                saved))))
            (custom? (checkpoint-ref settings 'custom-schedule)))
       (when (and custom? (not schedule))
         (error 'load-trm-checkpoint
@@ -551,9 +797,12 @@
                                          (list (string->keyword (symbol->string (car entry)))
                                                (cdr entry))))
                                    settings))
+             (rng-data (checkpoint-ref trainer-data 'rng))
              (trainer (apply make-trm-trainer model
                              initial-step: (checkpoint-ref trainer-data 'step)
                              schedule: schedule
+                             gradient-monitor: gradient-monitor
+                             rng: (and rng-data (rng-from-state rng-data))
                              keywords)))
         (restore-optimizer! (trainer-optimizer trainer) (checkpoint-ref ckpt 'optimizer))
         (let ((ema (trainer-ema trainer))

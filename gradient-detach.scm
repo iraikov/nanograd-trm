@@ -31,6 +31,8 @@
    (srfi 4)
    yasos
    nanograd-autograd
+   (prefix array-morphisms-grad am:)
+   (only nanograd-array-morphisms lazy-tensor-morph-variable get-or-make-lazy)
    )
 
   ;;; ==================================================================
@@ -52,11 +54,17 @@
        (define y (add x x))           ; y requires grad
        (define y-detached (detach y))  ; y-detached does not require grad
        (define z (mul y-detached x))   ; backward! z only flows through mul
+
+     For a lazy tensor (nanograd-array-morphisms) the result is the lazy
+     tensor of the same values under stop-gradient, so that the graph
+     still computes them but no gradient flows back through them.
      "
-    (make-base-tensor (tensor-data tensor)
-                      (tensor-shape tensor)
-                      (tensor-dtype tensor)
-                      #f))  ; requires-grad? = #f
+    (if (lazy-tensor? tensor)
+        (get-or-make-lazy (am:var-stop-gradient (lazy-tensor-morph-variable tensor)))
+        (make-base-tensor (tensor-data tensor)
+                          (tensor-shape tensor)
+                          (tensor-dtype tensor)
+                          #f)))  ; requires-grad? = #f
 
   (define (detach-if condition? tensor)
     "Conditionally detach a tensor based on a predicate.

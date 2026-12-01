@@ -36,6 +36,25 @@
 ;;; SwiGLU hidden sizes of round(expansion * size * 2/3) rounded up to a
 ;;; multiple of a fixed number.
 ;;;
+;;; Residual scale.  The output projection of every sublayer (w2 of the
+;;; SwiGLU networks, wo of attention) is multiplied at initialization by
+;;; the configuration's residual scale; 1 is the reference
+;;; initialization.  With the reference initialization a deep recursion
+;;; can be chaotic: each network application amplifies small changes of
+;;; its input by a factor above 1, and over the n + 1 applications of
+;;; each of T cycles the answer loses its relation to the input.  The
+;;; gradients of the last cycle are then large and carry little signal.
+;;; Smaller residual branches make each application closer to the
+;;; normalization alone, which does not amplify.  The residual scale may
+;;; also be the symbol auto: make-trm then calibrates it (see
+;;; make-trm) and the model's configuration holds the number found.
+;;;
+;;; The sensitivity is measured by trm-recursion-gain: the relative
+;;; change of y after each supervision step for a tiny random change of
+;;; the embedded input, divided by the relative size of that change.
+;;; Parameter gradients cannot show it, since the first T - 1 cycles of
+;;; every deep recursion run without gradients.
+;;;
 ;;; Around the network sit three more specs: a token embedding scaled
 ;;; by sqrt(D), an output head mapping each position of y to vocabulary
 ;;; logits, and a halting head reading position 0 of y.  The halting
@@ -70,7 +89,7 @@
    trm-config-vocab-size trm-config-seq-len trm-config-hidden-dim
    trm-config-n-layers trm-config-n trm-config-T trm-config-n-sup
    trm-config-network trm-config-dtype trm-config-n-heads
-   trm-config-expansion trm-config-multiple-of
+   trm-config-expansion trm-config-multiple-of trm-config-residual-scale
    trm-token-hidden-dim trm-channel-hidden-dim
    trm-parameter-count
 
@@ -79,6 +98,9 @@
    trm-embed trm-initial-state
    trm-latent-recursion trm-deep-recursion trm-deep-recursion/history
    trm-output-logits trm-halt-logit
+
+   ;; Sensitivity
+   trm-recursion-gain
    )
 
   (import
@@ -87,6 +109,7 @@
    (chicken format)
    (srfi 1)
    (srfi 4)
+   (only (chicken number-vector) subf32vector subf64vector)
    yasos
    datatype
    nanograd-autograd
@@ -107,6 +130,7 @@
   (define (positive-real? x) (and (real? x) (positive? x)))
   (define (network-kind? x) (memq x '(mixer attention)))
   (define (dtype? x) (memq x '(f32 f64)))
+  (define (residual-scale? x) (or (positive-real? x) (eq? x 'auto)))
 
   ;; The configuration of a model:
   ;;   vocab-size   number of token ids
@@ -121,6 +145,8 @@
   ;;   n-heads      attention heads (attention network only)
   ;;   expansion    SwiGLU expansion factor
   ;;   multiple-of  SwiGLU hidden sizes are rounded up to a multiple of it
+  ;;   residual-scale  factor on the sublayer output projections at
+  ;;                initialization, or auto
   (define-datatype trm-configuration trm-config?
     (TRMConfig (vocab-size positive-integer?)
                (seq-len positive-integer?)
@@ -133,7 +159,8 @@
                (dtype dtype?)
                (n-heads positive-integer?)
                (expansion positive-real?)
-               (multiple-of positive-integer?)))
+               (multiple-of positive-integer?)
+               (residual-scale residual-scale?)))
 
   (define (make-trm-config vocab-size seq-len
                            #!key
@@ -146,26 +173,33 @@
                            (dtype 'f32)
                            (n-heads 8)
                            (expansion 4)
-                           (multiple-of 256))
+                           (multiple-of 256)
+                           (residual-scale 1.0))
     "A model configuration for problems of SEQ-LEN tokens with ids below
      VOCAB-SIZE.  The defaults are the reference values for Sudoku:
      D = 512, two blocks, n = 6, T = 3, N_sup = 16, the MLP-Mixer
      network, and SwiGLU expansion 4 with hidden sizes rounded up to a
      multiple of 256.  The attention network needs HIDDEN-DIM divisible
-     by N-HEADS, with an even head size."
+     by N-HEADS, with an even head size.  RESIDUAL-SCALE (a positive
+     number, or the symbol auto for calibration by make-trm) multiplies
+     the output projection of every sublayer at initialization; the
+     default 1.0 is the reference initialization."
     (when (and (eq? network 'attention)
                (not (zero? (modulo hidden-dim n-heads))))
       (error 'make-trm-config "hidden-dim must be divisible by n-heads"
              hidden-dim n-heads))
+    (unless (residual-scale? residual-scale)
+      (error 'make-trm-config "residual-scale must be a positive number or auto"
+             residual-scale))
     (TRMConfig vocab-size seq-len hidden-dim n-layers n T n-sup
-               network dtype n-heads expansion multiple-of))
+               network dtype n-heads expansion multiple-of residual-scale))
 
   (define (trm-config->alist config)
     "CONFIG as an association list from field names to values, the form
      kept in checkpoints."
     (cases trm-configuration config
       (TRMConfig (vocab-size seq-len hidden-dim n-layers n T n-sup
-                  network dtype n-heads expansion multiple-of)
+                  network dtype n-heads expansion multiple-of residual-scale)
         `((vocab-size . ,vocab-size)
           (seq-len . ,seq-len)
           (hidden-dim . ,hidden-dim)
@@ -177,10 +211,12 @@
           (dtype . ,dtype)
           (n-heads . ,n-heads)
           (expansion . ,expansion)
-          (multiple-of . ,multiple-of)))))
+          (multiple-of . ,multiple-of)
+          (residual-scale . ,residual-scale)))))
 
   (define (alist->trm-config alist)
-    "The configuration whose trm-config->alist is ALIST."
+    "The configuration whose trm-config->alist is ALIST.  A missing
+     residual-scale is 1.0, the reference initialization."
     (let ((field (lambda (key)
                    (let ((entry (assq key alist)))
                      (unless entry
@@ -196,7 +232,12 @@
                        dtype: (field 'dtype)
                        n-heads: (field 'n-heads)
                        expansion: (field 'expansion)
-                       multiple-of: (field 'multiple-of))))
+                       multiple-of: (field 'multiple-of)
+                       residual-scale: (alist-ref 'residual-scale alist eq? 1.0))))
+
+  (define (with-residual-scale config scale)
+    (alist->trm-config (cons (cons 'residual-scale scale)
+                             (alist-delete 'residual-scale (trm-config->alist config)))))
 
   (define (config-field config key)
     (cdr (assq key (trm-config->alist config))))
@@ -213,6 +254,7 @@
   (define (trm-config-n-heads c) (config-field c 'n-heads))
   (define (trm-config-expansion c) (config-field c 'expansion))
   (define (trm-config-multiple-of c) (config-field c 'multiple-of))
+  (define (trm-config-residual-scale c) (config-field c 'residual-scale))
 
   (define (trm-token-hidden-dim config)
     "Hidden size of the token-mixing SwiGLU network of the mixer blocks,
@@ -344,40 +386,10 @@
     (let-values (((y state) (layer-apply spec (child-vars vars (spec-name spec)) x)))
       y))
 
-  (define (make-trm config #!key (rng #f) (vars #f))
-    "A Tiny Recursive Model with the configuration CONFIG (see
-     make-trm-config).
-
-     Its variables are VARS when given, a tree as returned by trm-vars
-     (for example loaded from a checkpoint); otherwise they are drawn
-     fresh from RNG, a generator from make-rng, or from CHICKEN's global
-     generator when RNG is #f.
-
-     Operations (each computing operation accepts vars: to compute with
-     other variables of the same names and shapes).  Shapes are given
-     for one problem; for a batch of B problems each gains a leading
-     axis B, and the halting logits have shape (B).
-
-       (trm-embed trm tokens)            embedded input x, (L, D); TOKENS
-                                         is a list of L ids, or a list
-                                         of B such lists
-       (trm-initial-state trm)           y_init and z_init, two (L, D)
-                                         tensors without gradients;
-                                         batch-size: B gives (B, L, D)
-       (trm-latent-recursion trm x y z)  new y and z, with gradients
-       (trm-deep-recursion trm x y z)    detached y and z, logits (L, V)
-                                         and halting logit (1)
-       (trm-deep-recursion/history trm x y z)
-                                         as trm-deep-recursion, with a
-                                         fifth value: the n latent
-                                         states of the last recursion,
-                                         oldest first, with gradients
-       (trm-output-logits trm y)         logits (L, V)
-       (trm-halt-logit trm y)            halting logit (1); positive
-                                         means halt
-       (parameters trm)                  trainable tensors, in tree order
-       (zero-grad-layer! trm)            clears their gradients
-       (trm-config trm), (trm-vars trm), (trm-network-spec trm)"
+  ;; The model of CONFIG, whose residual scale is a number, with the
+  ;; variables VARS or, when VARS is #f, fresh variables from RNG with the
+  ;; sublayer output projections multiplied by the residual scale.
+  (define (build-trm config rng vars)
     (unless (trm-config? config)
       (error 'make-trm "not a TRM configuration" config))
     (let* ((V (trm-config-vocab-size config))
@@ -401,6 +413,8 @@
                                                   rng)))
                           (y-init (make-initial-state-vector D dtype rng))
                           (z-init (make-initial-state-vector D dtype rng)))
+                     (for-each (lambda (t) (scale-tensor-data! t (trm-config-residual-scale config)))
+                               (residual-output-projections params))
                      (make-vars params (list (cons 'y-init y-init)
                                              (cons 'z-init z-init)))))
                   ((vars? vars) vars)
@@ -429,14 +443,23 @@
 
       ;; The halting head reads position 0 of each problem: the first
       ;; row of y (L, D), or the first D columns of y seen as (B, L D).
+      ;; For a lazy batch y, position 0 is the first entry of y with its
+      ;; first two axes swapped.
       (define (halt-logit vars y)
         (let ((shape (tensor-shape y)))
-          (if (= (length shape) 2)
-              (output-of q-head vars (reshape (slice-tensor y 0 1) (list D)))
-              (let ((B (car shape)))
-                (reshape (output-of q-head vars
-                                    (slice-columns (reshape y (list B (* L D))) 0 D))
-                         (list B))))))
+          (cond ((= (length shape) 2)
+                 (output-of q-head vars (reshape (slice-tensor y 0 1) (list D))))
+                ((lazy-tensor? y)
+                 (let ((B (car shape)))
+                   (reshape (output-of q-head vars
+                                       (reshape (slice-tensor (transpose-tensor y '(1 0 2)) 0 1)
+                                                (list B D)))
+                            (list B))))
+                (else
+                 (let ((B (car shape)))
+                   (reshape (output-of q-head vars
+                                       (slice-columns (reshape y (list B (* L D))) 0 D))
+                            (list B)))))))
 
       ;; T - 1 latent recursions on detached variables and inputs, then
       ;; one on VARS.  Frozen variables alone would still let a graph
@@ -507,5 +530,201 @@
 
        ((trm-halt-logit self y #!key (vars live-vars))
         (halt-logit vars y)))))
+
+  ;;; ==================================================================
+  ;;; Residual scale and calibration
+  ;;; ==================================================================
+
+  (define (residual-output-projections params)
+    "The output projections of the sublayers of the network in the
+     parameter tree PARAMS: the weights named w2 (SwiGLU) and wo
+     (attention) under net."
+    (filter-map (lambda (entry)
+                  (let ((path (car entry)))
+                    (and (memq 'net path)
+                         (>= (length path) 2)
+                         (memq (list-ref path (- (length path) 2)) '(w2 wo))
+                         (cdr entry))))
+                (tree-paths params)))
+
+  (define (scale-tensor-data! t factor)
+    (unless (= factor 1)
+      (let ((v (tensor-data t)))
+        (case (tensor-dtype t)
+          ((f32) (do ((i 0 (+ i 1))) ((= i (f32vector-length v)))
+                   (f32vector-set! v i (* factor (f32vector-ref v i)))))
+          ((f64) (do ((i 0 (+ i 1))) ((= i (f64vector-length v)))
+                   (f64vector-set! v i (* factor (f64vector-ref v i)))))))))
+
+  (define (copy-tensor-data t)
+    (let ((v (tensor-data t)))
+      (case (tensor-dtype t)
+        ((f32) (subf32vector v 0 (f32vector-length v)))
+        ((f64) (subf64vector v 0 (f64vector-length v))))))
+
+  (define (set-scaled-data! t original factor)
+    ;; The data of T becomes FACTOR times ORIGINAL.
+    (let ((v (tensor-data t)))
+      (case (tensor-dtype t)
+        ((f32) (do ((i 0 (+ i 1))) ((= i (f32vector-length v)))
+                 (f32vector-set! v i (* factor (f32vector-ref original i)))))
+        ((f64) (do ((i 0 (+ i 1))) ((= i (f64vector-length v)))
+                 (f64vector-set! v i (* factor (f64vector-ref original i))))))))
+
+  (define (round-down-2 x)
+    ;; X, a positive number below 10, rounded down to two significant
+    ;; digits.
+    (let ((k (expt 10 (- 1 (inexact->exact (floor (/ (log x) (log 10.0))))))))
+      (/ (floor (* x k)) k)))
+
+  ;; The smallest residual scale tried; a model whose gain exceeds the
+  ;; target even there is an error.
+  (define smallest-residual-scale 1e-4)
+
+  (define (calibrate-residual-scale! model target step batch)
+    ;; Lowers the output projections of MODEL (drawn with scale 1) to
+    ;; the scale described for make-trm, and returns that scale.
+    (let* ((config (trm-config model))
+           (step (if (eq? step 'last) (trm-config-n-sup config) step))
+           (V (trm-config-vocab-size config))
+           (L (trm-config-seq-len config))
+           (rng (make-rng 0))
+           (tokens (list-tabulate
+                    batch
+                    (lambda (i)
+                      (list-tabulate L (lambda (j) (min (- V 1)
+                                                        (inexact->exact
+                                                         (floor (* V (rng-uniform rng))))))))))
+           (projections (residual-output-projections (vars-params (trm-vars model))))
+           (originals (map copy-tensor-data projections))
+           (gain-at (lambda (scale)
+                      (for-each (lambda (t o) (set-scaled-data! t o scale)) projections originals)
+                      (last (trm-recursion-gain model tokens n-sup: step)))))
+      (if (<= (gain-at 1.0) target)
+          (begin (gain-at 1.0) 1.0)
+          (begin
+            (when (> (gain-at smallest-residual-scale) target)
+              (error 'make-trm "no residual scale reaches the calibration target"
+                     target smallest-residual-scale))
+            (let loop ((lo smallest-residual-scale) (hi 1.0))
+              (if (< (/ hi lo) 1.01)
+                  (let ((scale (round-down-2 lo)))
+                    (gain-at scale)
+                    scale)
+                  (let ((mid (sqrt (* lo hi))))
+                    (if (<= (gain-at mid) target)
+                        (loop mid hi)
+                        (loop lo mid)))))))))
+
+  (define (make-trm config #!key (rng #f) (vars #f) (calibration-target 10.0)
+                    (calibration-step 'last) (calibration-batch 8))
+    "A Tiny Recursive Model with the configuration CONFIG (see
+     make-trm-config).
+
+     Its variables are VARS when given, a tree as returned by trm-vars
+     (for example loaded from a checkpoint); otherwise they are drawn
+     fresh from RNG, a generator from make-rng, or from CHICKEN's global
+     generator when RNG is #f, and the output projection of every
+     sublayer is multiplied by the configuration's residual scale.
+
+     A residual scale of auto is calibrated on fresh variables: the
+     model is drawn with scale 1, and if the recursion gain after
+     supervision step CALIBRATION-STEP (trm-recursion-gain, on
+     CALIBRATION-BATCH problems of random tokens) exceeds
+     CALIBRATION-TARGET, the scale is lowered by bisection on a log scale
+     to a value, rounded down to two significant digits, whose gain does
+     not exceed the target: the largest such value when the gain grows
+     with the scale.  The model's configuration then
+     holds that number, so that a checkpoint records it and the same
+     number with the same RNG seed gives the same model.  With VARS
+     given, auto is kept and nothing is calibrated.
+
+     CALIBRATION-STEP is a step number or the symbol last, for N_sup
+     (the default).  The gain of the first step hardly depends on the
+     scale: it stays near 1 while the gain of the last step changes by
+     three orders of magnitude.  A first-step target therefore picks the
+     largest scale near the edge, where the gain of later steps is
+     large and training can settle early on an answer that ignores the
+     input.  The default target 10 for the last step allows a moderate
+     amplification over the whole recursion.
+
+     Operations (each computing operation accepts vars: to compute with
+     other variables of the same names and shapes).  Shapes are given
+     for one problem; for a batch of B problems each gains a leading
+     axis B, and the halting logits have shape (B).
+
+       (trm-embed trm tokens)            embedded input x, (L, D); TOKENS
+                                         is a list of L ids, or a list
+                                         of B such lists
+       (trm-initial-state trm)           y_init and z_init, two (L, D)
+                                         tensors without gradients;
+                                         batch-size: B gives (B, L, D)
+       (trm-latent-recursion trm x y z)  new y and z, with gradients
+       (trm-deep-recursion trm x y z)    detached y and z, logits (L, V)
+                                         and halting logit (1)
+       (trm-deep-recursion/history trm x y z)
+                                         as trm-deep-recursion, with a
+                                         fifth value: the n latent
+                                         states of the last recursion,
+                                         oldest first, with gradients
+       (trm-output-logits trm y)         logits (L, V)
+       (trm-halt-logit trm y)            halting logit (1); positive
+                                         means halt
+       (parameters trm)                  trainable tensors, in tree order
+       (zero-grad-layer! trm)            clears their gradients
+       (trm-config trm), (trm-vars trm), (trm-network-spec trm)"
+    (unless (trm-config? config)
+      (error 'make-trm "not a TRM configuration" config))
+    (if (and (eq? (trm-config-residual-scale config) 'auto) (not vars))
+        (let* ((model (build-trm (with-residual-scale config 1.0) rng #f))
+               (scale (calibrate-residual-scale! model calibration-target calibration-step
+                                                 calibration-batch)))
+          (build-trm (with-residual-scale config scale) #f (trm-vars model)))
+        (build-trm config rng vars)))
+
+  ;;; ==================================================================
+  ;;; Sensitivity of the recursion
+  ;;; ==================================================================
+
+  (define (l2-norm t)
+    (let ((v (tensor-data t)))
+      (case (tensor-dtype t)
+        ((f32) (let loop ((i 0) (s 0.0))
+                 (if (= i (f32vector-length v))
+                     (sqrt s)
+                     (loop (+ i 1) (+ s (* (f32vector-ref v i) (f32vector-ref v i)))))))
+        ((f64) (let loop ((i 0) (s 0.0))
+                 (if (= i (f64vector-length v))
+                     (sqrt s)
+                     (loop (+ i 1) (+ s (* (f64vector-ref v i) (f64vector-ref v i))))))))))
+
+  (define (trm-recursion-gain model tokens #!key (vars #f) (n-sup #f) (eps 1e-4) (seed 0))
+    "The sensitivity of MODEL's recursion to its input on the problems
+     TOKENS (a list of token-id lists).  The embedded input x is moved by
+     a random change of relative size EPS (normal values from a
+     generator seeded with SEED), and both inputs run N-SUP supervision
+     steps (default the configuration's) from the initial states with
+     the variables VARS (default the model's own).  Returns the list
+     over steps of |y' - y| / |y| divided by EPS, where y and y' are the
+     answer states after the step.  No gradient graph is built.  A gain
+     far above 1 within one step means that the recursion amplifies
+     small differences of its input."
+    (let* ((n-sup (or n-sup (trm-config-n-sup (trm-config model))))
+           (vars (vars-map detach (or vars (trm-vars model))))
+           (x (detach (trm-embed model tokens vars: vars)))
+           (rng (make-rng seed))
+           (noise (make-sampled-tensor (tensor-shape x) (tensor-dtype x)
+                                       (lambda () (rng-normal rng))
+                                       requires-grad?: #f))
+           (x2 (add x (scale-op noise (/ (* eps (l2-norm x)) (l2-norm noise))))))
+      (let-values (((y0 z0) (trm-initial-state model vars: vars batch-size: (length tokens))))
+        (let loop ((s 1) (y y0) (z z0) (y2 y0) (z2 z0) (gains '()))
+          (if (> s n-sup)
+              (reverse gains)
+              (let-values (((ya za la qa) (trm-deep-recursion model x y z vars: vars))
+                           ((yb zb lb qb) (trm-deep-recursion model x2 y2 z2 vars: vars)))
+                (loop (+ s 1) ya za yb zb
+                      (cons (/ (/ (l2-norm (sub ya yb)) (l2-norm ya)) eps) gains))))))))
+
 
 ) ;; end module

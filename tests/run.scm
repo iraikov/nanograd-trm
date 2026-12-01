@@ -32,7 +32,10 @@
     "test-self-supervised-loss"
     "test-frozen-views"
     "test-trm"
-    "test-trm-train"))
+    "test-trm-train"
+    "test-trm-am"
+    "test-sudoku"
+    "test-analysis"))
 
 ;; The directory holding this script, so that the suite can be run from
 ;; any working directory.

@@ -50,6 +50,7 @@
    trainer-model trainer-optimizer trainer-ema trainer-step
    trainer-settings trainer-eval-vars trainer-rng
    trm-train-batch!
+   record-update!
 
    ;; Evaluation
    trm-evaluate halt-logit-threshold
@@ -293,6 +294,57 @@
            (make-linear-warmup-schedule 0.0 learning-rate warmup-steps))
           (else (make-constant-schedule learning-rate))))
 
+  ;; The operation an update monitor provides: called after every
+  ;; optimizer step with the trainer's step count (after the step) and
+  ;; the parameter tensors, in the order of (parameters model).
+  (define-operation (record-update! monitor step parameters))
+
+  ;; Number vectors of either float type.
+  (define (vref v i) (if (f32vector? v) (f32vector-ref v i) (f64vector-ref v i)))
+  (define (vset! v i x) (if (f32vector? v) (f32vector-set! v i x) (f64vector-set! v i x)))
+  (define (vlength v) (if (f32vector? v) (f32vector-length v) (f64vector-length v)))
+  (define (data-copy v)
+    (let* ((n (vlength v)) (out (if (f32vector? v) (make-f32vector n) (make-f64vector n))))
+      (do ((i 0 (+ i 1))) ((= i n) out)
+        (vset! out i (vref v i)))))
+
+  (define (update-factors model params scales)
+    ;; The factor of each parameter in PARAMS: that of the first entry
+    ;; of SCALES whose prefix starts the parameter's path, else 1.
+    (let ((paths (tree-paths (vars-params (trm-vars model)))))
+      (map (lambda (p)
+             (let* ((entry (find (lambda (e) (eq? (cdr e) p)) paths))
+                    (name (if entry (path->string (car entry)) ""))
+                    (hit (find (lambda (s)
+                                   (let ((prefix (car s)))
+                                     (and (<= (string-length prefix) (string-length name))
+                                          (string=? prefix
+                                                    (substring name 0 (string-length prefix))))))
+                                 scales)))
+               (if hit (exact->inexact (cadr hit)) 1.0)))
+           params)))
+
+  (define (adjust-updates! params before factors max-ratio)
+    ;; Scales the update W - W_before of each parameter by its factor,
+    ;; then, with MAX-RATIO, down to at most MAX-RATIO ||W_before||.
+    (for-each
+     (lambda (p b f)
+       (let ((v (tensor-data p)))
+         (unless (= f 1)
+           (do ((i 0 (+ i 1))) ((= i (vlength v)))
+             (vset! v i (+ (vref b i) (* f (- (vref v i) (vref b i)))))))
+         (when max-ratio
+           (let loop ((i 0) (d 0.0) (n 0.0))
+             (if (< i (vlength v))
+                 (let ((x (- (vref v i) (vref b i))))
+                   (loop (+ i 1) (+ d (* x x)) (+ n (* (vref b i) (vref b i)))))
+                 (let ((d (sqrt d)) (n (sqrt n)))
+                   (when (and (> n 0) (> d (* max-ratio n)))
+                     (let ((c (/ (* max-ratio n) d)))
+                       (do ((i 0 (+ i 1))) ((= i (vlength v)))
+                         (vset! v i (+ (vref b i) (* c (- (vref v i) (vref b i))))))))))))))
+     params before factors))
+
   (define (make-trm-trainer model
                             #!key
                             (learning-rate 1e-4)
@@ -312,6 +364,11 @@
                             (lambda-consistency 0.0)
                             (lambda-smoothness 0.0)
                             (gradient-monitor #f)
+                            (update-monitor #f)
+                            (learning-rate-scales '())
+                            (max-update-ratio #f)
+                            (max-update-ratio-steps #f)
+                            (ce-loss-weight 1.0)
                             (initial-step 0)
                             (backend 'strict))
     "A trainer for the TRM MODEL (from make-trm).
@@ -325,7 +382,7 @@
      to a global norm of at most MAX-GRAD-NORM (#f: no clipping).  An
      EMA of the parameters with decay EMA-DECAY is kept for evaluation
      (#f: none).  The loss of a supervision step is
-       CE + HALT-LOSS-WEIGHT BCE
+       CE-LOSS-WEIGHT CE + HALT-LOSS-WEIGHT BCE
           + LAMBDA-CONSISTENCY consistency + LAMBDA-SMOOTHNESS smoothness
      INITIAL-STEP is the optimizer step count to start from, used when
      resuming from a checkpoint.
@@ -345,6 +402,31 @@
      gradients of every supervision step before clipping, and each
      step record then carries the health check of that step.  The
      monitor is not part of the trainer's settings or checkpoints.
+
+     UPDATE-MONITOR, when given, is an object with the operation
+     record-update!.  It is called after every optimizer step (and EMA
+     update) with the step count and the parameter tensors, so that
+     consecutive calls see the parameters before and after one update.
+     It is not part of the settings or checkpoints either.
+
+     LEARNING-RATE-SCALES is a list of (PREFIX FACTOR) lists.  A
+     parameter whose path (such as q-head/weight) starts with PREFIX
+     takes FACTOR times the update the optimizer gives it, the first
+     matching prefix winning; a factor 0 freezes the parameter.  The
+     update is scaled after the optimizer's step, W_before + FACTOR
+     (W - W_before), which for AdamW equals a learning rate FACTOR times
+     as large for that parameter, weight decay included: the moments do
+     not depend on the learning rate.
+     MAX-UPDATE-RATIO, when a number r, then scales down the update of
+     any parameter whose ||W - W_before|| exceeds r ||W_before||, to
+     exactly that size; a parameter that is 0 before the step is left
+     as it is.  With MAX-UPDATE-RATIO-STEPS, a count n, the bound holds
+     for the optimizer steps 0 .. n - 1 only, and the trainer stops
+     scaling after them.  Both keep a copy of the parameters for each
+     step while they act, and neither does anything at their defaults.
+     CE-LOSS-WEIGHT weights the cross-entropy in the loss (the records
+     report the unweighted value).  Only the strict backend supports a
+     weight other than 1.
 
      Halting exploration: a problem leaves the batch when its halting
      logit is positive and it has had at least its minimum number of
@@ -401,11 +483,29 @@
     (when (and (eq? backend 'am) (or (> lambda-consistency 0) (> lambda-smoothness 0)))
       (error 'make-trm-trainer
              "the am backend does not support the consistency and smoothness losses"))
+    (when (and (eq? backend 'am) (not (= ce-loss-weight 1)))
+      (error 'make-trm-trainer "the am backend does not support a cross-entropy weight"
+             ce-loss-weight))
+    (unless (and (list? learning-rate-scales)
+                 (every (lambda (e) (and (list? e) (= (length e) 2)
+                                         (string? (car e)) (real? (cadr e))))
+                        learning-rate-scales))
+      (error 'make-trm-trainer "learning-rate-scales must be a list of (prefix factor)"
+             learning-rate-scales))
+    (unless (or (not max-update-ratio) (and (real? max-update-ratio) (> max-update-ratio 0)))
+      (error 'make-trm-trainer "max-update-ratio must be #f or positive" max-update-ratio))
+    (unless (or (not max-update-ratio-steps)
+                (and (integer? max-update-ratio-steps) (exact? max-update-ratio-steps)
+                     (>= max-update-ratio-steps 0)))
+      (error 'make-trm-trainer "max-update-ratio-steps must be #f or a count"
+             max-update-ratio-steps))
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
            (n-sup (trm-config-n-sup config))
            (params (parameters model))
+           (factors (update-factors model params learning-rate-scales))
+           (scaled? (any (lambda (f) (not (= f 1))) factors))
            (optimizer (make-adamw params learning-rate: learning-rate
                                   beta1: beta1 beta2: beta2 epsilon: epsilon
                                   weight-decay: weight-decay))
@@ -434,6 +534,10 @@
                        (halt-exploration . ,halt-exploration)
                        (lambda-consistency . ,lambda-consistency)
                        (lambda-smoothness . ,lambda-smoothness)
+                       (learning-rate-scales . ,learning-rate-scales)
+                       (max-update-ratio . ,max-update-ratio)
+                       (max-update-ratio-steps . ,max-update-ratio-steps)
+                       (ce-loss-weight . ,ce-loss-weight)
                        (backend . ,backend)))
            ;; The compiled supervision step of the am backend, made on
            ;; first use.
@@ -475,7 +579,8 @@
                        (smoothness (and (> lambda-smoothness 0)
                                         (smoothness-loss history)))
                        (total (fold (lambda (term acc) (if term (add acc term) acc))
-                                    (add ce (scale-op halt-loss halt-loss-weight))
+                                    (add (if (= ce-loss-weight 1) ce (scale-op ce ce-loss-weight))
+                                         (scale-op halt-loss halt-loss-weight))
                                     (list (and consistency
                                                (scale-op consistency lambda-consistency))
                                           (and smoothness
@@ -490,18 +595,26 @@
                             (exact-accuracy . ,(ratio (apply + solved) B)))
                           solved))))))
 
-      ;; Clips, steps the optimizer and the EMA, clears the gradients.
-      ;; Returns the gradient norm before clipping and the learning rate.
+      ;; Clips, steps the optimizer (scaling its updates when asked) and
+      ;; the EMA, clears the gradients.  Returns the gradient norm before
+      ;; clipping and the learning rate.
       (define (update!)
-        (let ((norm (if max-grad-norm
-                        (clip-gradients-by-norm! params max-grad-norm)
-                        (compute-gradient-norm params)))
-              (lr (learning-rate-at step)))
-          (set-learning-rate! optimizer lr)
-          (step! optimizer)
+        (let* ((norm (if max-grad-norm
+                         (clip-gradients-by-norm! params max-grad-norm)
+                         (compute-gradient-norm params)))
+               (lr (learning-rate-at step))
+               (ratio (and max-update-ratio
+                           (or (not max-update-ratio-steps) (< step max-update-ratio-steps))
+                           max-update-ratio))
+               (adjust? (or ratio scaled?)))
+          (let ((before (and adjust? (map (lambda (p) (data-copy (tensor-data p))) params))))
+            (set-learning-rate! optimizer lr)
+            (step! optimizer)
+            (when adjust? (adjust-updates! params before factors ratio)))
           (when ema (ema-update! ema params))
           (zero-grad-layer! model)
           (set! step (+ step 1))
+          (when update-monitor (record-update! update-monitor step params))
           (values norm lr)))
 
       (define (minimum-halt-step)
@@ -752,18 +865,26 @@
                      (rng . ,(and (trainer-rng trainer) (rng-state (trainer-rng trainer))))))
          (extra . ,extra)))))
 
+  ;; Trainer settings that checkpoints saved before them do not hold.
+  (define later-settings
+    '(backend learning-rate-scales max-update-ratio max-update-ratio-steps ce-loss-weight))
+
   (define (load-trm-checkpoint filepath #!key (schedule #f) (gradient-monitor #f)
-                               (overrides '()))
+                               (update-monitor #f) (overrides '()))
     "Reads a checkpoint written by save-trm-checkpoint and returns two
      values: a trainer in the saved state, whose model is
      (trainer-model trainer), and the extra data.  A trainer that used
      its own learning-rate schedule needs it again as SCHEDULE.  The
-     trainer records its gradients in GRADIENT-MONITOR when given.
+     trainer records its gradients in GRADIENT-MONITOR and its updates
+     in UPDATE-MONITOR when given.
      OVERRIDES is an association list of trainer settings that replace
      the saved ones, for example ((total-steps . 16000)) to extend the
      cosine decay of a run that is trained further, or ((backend . am))
      to continue it on compiled supervision steps; the step count, the
-     optimizer state and the EMA are kept."
+     optimizer state and the EMA are kept.  The settings backend,
+     learning-rate-scales, max-update-ratio, max-update-ratio-steps and
+     ce-loss-weight may be given for checkpoints saved before they
+     existed."
     (let* ((ckpt (read-checkpoint filepath
                                   format: trm-checkpoint-format
                                   version: trm-checkpoint-version))
@@ -775,18 +896,24 @@
            (saved (checkpoint-ref trainer-data 'settings))
            (settings (begin
                        (for-each (lambda (entry)
-                                   ;; backend may be given for checkpoints
-                                   ;; saved before it was a setting.
-                                   (unless (or (eq? (car entry) 'backend)
+                                   ;; Settings added later may be given for
+                                   ;; checkpoints saved before them.
+                                   (unless (or (memq (car entry) later-settings)
                                                (and (assq (car entry) saved)
                                                     (not (eq? (car entry) 'custom-schedule))))
                                      (error 'load-trm-checkpoint
                                             "not a trainer setting" (car entry))))
                                  overrides)
-                       (map (lambda (entry) (or (assq (car entry) overrides) entry))
-                            (if (and (assq 'backend overrides) (not (assq 'backend saved)))
-                                (cons '(backend . strict) saved)
-                                saved))))
+                       (append
+                        (map (lambda (entry) (or (assq (car entry) overrides) entry))
+                             (if (and (assq 'backend overrides) (not (assq 'backend saved)))
+                                 (cons '(backend . strict) saved)
+                                 saved))
+                        (filter (lambda (entry)
+                                  (and (not (eq? (car entry) 'backend))
+                                       (memq (car entry) later-settings)
+                                       (not (assq (car entry) saved))))
+                                overrides))))
            (custom? (checkpoint-ref settings 'custom-schedule)))
       (when (and custom? (not schedule))
         (error 'load-trm-checkpoint
@@ -802,6 +929,7 @@
                              initial-step: (checkpoint-ref trainer-data 'step)
                              schedule: schedule
                              gradient-monitor: gradient-monitor
+                             update-monitor: update-monitor
                              rng: (and rng-data (rng-from-state rng-data))
                              keywords)))
         (restore-optimizer! (trainer-optimizer trainer) (checkpoint-ref ckpt 'optimizer))

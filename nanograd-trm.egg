@@ -32,6 +32,10 @@
                                                 nanograd-self-supervised-losses
                                                 nanograd-gradient-detach)
                         (csc-options "-O3" "-d1"))
+             (extension nanograd-trm-health (source "health.scm")
+                        (component-dependencies nanograd-trm nanograd-trm-train
+                                                nanograd-gradient-detach)
+                        (csc-options "-O3" "-d1"))
              (extension nanograd-trm-sudoku (source "sudoku.scm")
                         (component-dependencies nanograd-trm-train)
                         (csc-options "-O3" "-d1"))

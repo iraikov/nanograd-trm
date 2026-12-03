@@ -39,6 +39,8 @@
 ;;;   checkpoint.cbor     the trainer, the batch count and the data
 ;;;                       generator's state, written every checkpoint-every
 ;;;                       batches and at the end
+;;;   checkpoint-B.cbor   the same after batch B, kept for every B in the
+;;;                       list checkpoint-keep (default #f: none)
 ;;;
 ;;; The .tsv files are tab-separated, with a header line; show one as
 ;;; aligned columns with
@@ -111,6 +113,69 @@
 ;;; switches the backend of the run from there on; the checkpoint keeps
 ;;; the choice.
 ;;;
+;;; Health: health=#t probes the live model on a fixed set of training
+;;; puzzles (the first probe-size, unaugmented) and writes per batch, up to
+;;; health-until and then every diagnose-every batches (and at batch 0 of
+;;; a new run):
+;;;
+;;;   early.tsv           the cross-entropy and training y-spread of the
+;;;                       batch; the update ratios ||dW|| / ||W|| of the
+;;;                       parameters over the batch's optimizer steps
+;;;                       (min, median and max of the per-parameter means,
+;;;                       and the parameter with the largest); the effective
+;;;                       ranks of y and z across the probe puzzles and the
+;;;                       probe gain after the first and the last
+;;;                       supervision step; the sensitivities of one latent
+;;;                       recursion to z and to x and their ratio, from the
+;;;                       initial states and from those before the last
+;;;                       step; the effective rank of the embedding table;
+;;;                       the status (healthy, warning, collapsed) with its
+;;;                       reasons; the ranks and gains of every step; and
+;;;                       the processor seconds the probe took
+;;;   updates.tsv         the mean and largest update ratio of every
+;;;                       parameter over the batch
+;;;   sublayers.tsv       every sublayer-every recorded batch, the spread
+;;;                       across 16 probe puzzles of the output of each
+;;;                       part of the network (MLP-Mixer networks)
+;;;
+;;; See nanograd-trm-health for the definitions.  The probe runs on the
+;;; run's backend; with backend=am it compiles two functions for the
+;;; probe's size.  A status other than healthy is printed; the run goes on.
+;;;
+;;; Updates: learning-rate-scales=((PREFIX FACTOR) ...) multiplies the
+;;; learning rate of every parameter whose path starts with PREFIX, a
+;;; string such as "q-head" or "lm-head" (factor 0 freezes it);
+;;; max-update-ratio=R scales down any update larger than R times its
+;;; parameter's norm, with max-update-ratio-steps=N during the first N
+;;; optimizer steps only (N #f: during all steps).  By default updates are
+;;; bounded at 0.002 during the first 400 steps, which keeps large or fast
+;;; settings from collapsing early; max-update-ratio=#f turns the bound
+;;; off.  A run whose settings.scm predates these settings ran without the
+;;; bound and keeps it off when resumed or forked.  ce-loss-weight=W weights the cross-entropy in the
+;;; loss (backend=strict only).  See make-trm-trainer.
+;;;
+;;; Forks: from=PATH starts a new run in OUT from the checkpoint PATH of
+;;; another run (for example runs/A/checkpoint-4.cbor), with that run's
+;;; settings and puzzles (copied into OUT) and its data generator, so
+;;; that a fork given no other setting repeats the original run's
+;;; batches.  Besides the settings that may change on resuming, a fork
+;;; may change learning-rate, weight-decay, halt-loss-weight,
+;;; learning-rate-scales, max-update-ratio, max-update-ratio-steps and
+;;; ce-loss-weight, which then
+;;; apply from the fork's first batch on; learning-rate scales the whole
+;;; schedule.  The log files start at the batch after the checkpoint;
+;;; gain.tsv and early.tsv also hold the checkpoint's own batch.
+;;;
+;;; Collapse: a run whose mean cross-entropy stays at the plateau of the
+;;; uniform distribution over the digits, ln k for k digits, for
+;;; collapse-warning batches in a row gets a warning; after
+;;; collapse-patience batches in a row (#f: never) it is taken as
+;;; collapsed: it saves its checkpoint, writes collapsed.txt with the
+;;; batch, the stretch at the plateau and the settings that most often
+;;; prevent it, and exits with status 2.  Runs that learn slowly can stay
+;;; at the plateau for more than a hundred batches before they leave it.
+;;; On resuming, the count starts again.
+;;;
 ;;; OpenBLAS starts one thread per core for every matrix product, which
 ;;; for matrices this small costs far more than it saves; run with
 ;;; OPENBLAS_NUM_THREADS=1.
@@ -132,10 +197,12 @@
               tree-paths path->string)
         (only nanograd-diagnostics make-gradient-monitor diagnose-training)
         (only tabular writer)
+        yasos
         nanograd-trm
         nanograd-trm-train
         nanograd-trm-sudoku
         nanograd-trm-analysis
+        nanograd-trm-health
         (only array-morphisms-blas-exec register-blas-backend!)
         (only array-morphisms-blas-egg-backend make-blas-egg-backend)
         (only array-morphisms-activation-exec register-activation-backend!)
@@ -190,7 +257,19 @@
     (diagnose-every . #f)       ; gradients, states and gain also every this many batches
     (target . #f)
     (target-set . test)
-    (halt-threshold . 0.5)))    ; evaluation: halt at halting probability above this
+    (halt-threshold . 0.5)      ; evaluation: halt at halting probability above this
+    (health . #f)               ; probe the early training dynamics (early.tsv)
+    (health-until . 100)        ; probe every batch up to this one, then every diagnose-every
+    (probe-size . 32)           ; probe puzzles: the first this many training puzzles
+    (sublayer-every . 5)        ; sublayer spreads every this many probed batches
+    (learning-rate-scales . ()) ; list of (prefix factor): learning-rate factors by parameter
+    (max-update-ratio . 0.002)  ; largest update as a fraction of its parameter's norm (#f: none)
+    (max-update-ratio-steps . 400) ; bound the updates for this many optimizer steps only (#f: all)
+    (ce-loss-weight . 1.0)      ; weight of the cross-entropy in the loss (strict backend only)
+    (checkpoint-keep . #f)      ; list of batches whose checkpoints are kept
+    (from . #f)                 ; checkpoint of another run that this run starts from
+    (collapse-warning . 25)     ; warn after this many batches in a row at the plateau
+    (collapse-patience . 250))) ; stop after this many (#f: never)
 
 (define (parse-arguments args)
   (map (lambda (arg)
@@ -198,7 +277,7 @@
            (unless i (error "arguments are key=value" arg))
            (let ((key (string->symbol (substring arg 0 i)))
                  (value (substring arg (+ i 1))))
-             (cons key (if (memq key '(out train-csv test-csv))
+             (cons key (if (memq key '(out train-csv test-csv from))
                            value
                            (with-input-from-string value read))))))
        args))
@@ -214,29 +293,66 @@
 
 (define resuming? (file-exists? (out-file "checkpoint.cbor")))
 
+;; The checkpoint a new run starts from, and the directory of its run.
+(define from (and (not resuming?) (alist-ref 'from arguments)))
+(define from-dir (and from (pathname-directory from)))
+(define forking? (and from #t))
+
+;; Settings whose default turns on a change to training, with the
+;; values of runs started before they existed.
+(define settings-before-default
+  '((max-update-ratio . #f) (max-update-ratio-steps . #f)))
+
 ;; Settings that may change when a run is resumed.
 (define resumable-settings
   '(batches total-steps eval-every checkpoint-every diagnose-every target target-set
-    halt-threshold backend))
+    halt-threshold backend health health-until probe-size sublayer-every checkpoint-keep
+    collapse-warning collapse-patience))
+
+;; Settings that a fork may change as well, with the names of the
+;; trainer settings they override.
+(define fork-settings
+  '((learning-rate . learning-rate) (weight-decay . weight-decay)
+    (halt-loss-weight . halt-loss-weight) (learning-rate-scales . learning-rate-scales)
+    (max-update-ratio . max-update-ratio) (max-update-ratio-steps . max-update-ratio-steps)
+    (ce-loss-weight . ce-loss-weight)))
 
 (define settings
-  (let ((given (alist-delete 'out arguments)))
+  (let ((given (if resuming?
+                   (alist-delete 'from (alist-delete 'out arguments))
+                   (alist-delete 'out arguments))))
     (for-each (lambda (p)
                 (unless (assq (car p) default-settings)
                   (error "unknown setting" (car p)))
-                (when (and resuming? (not (memq (car p) resumable-settings)))
-                  (error "only these settings can change on resuming" resumable-settings)))
+                ;; A fork resumed with its own command gives from again.
+                (when (and resuming? (not (memq (car p) resumable-settings))
+                           (not (eq? (car p) 'from)))
+                  (error "only these settings can change on resuming" resumable-settings))
+                (when (and forking? (not (memq (car p) resumable-settings))
+                           (not (assq (car p) fork-settings)) (not (eq? (car p) 'from)))
+                  (error "only these settings can change in a fork"
+                         (append resumable-settings (map car fork-settings)))))
               given)
-    (let ((base (if resuming?
-                    (with-input-from-file (out-file "settings.scm") read)
-                    default-settings)))
-      ;; Settings added after a run started take their default values.
+    (let ((base (cond (resuming? (with-input-from-file (out-file "settings.scm") read))
+                      (forking? (alist-update 'from #f
+                                              (with-input-from-file
+                                                  (make-pathname from-dir "settings.scm")
+                                                read)))
+                      (else default-settings))))
+      ;; Settings added after a run started take their default values,
+      ;; except those that change training, which take the values the run
+      ;; trained with.
       (let ((merged (map (lambda (p) (or (assq (car p) given) p))
-                         (append base (remove (lambda (p) (assq (car p) base))
-                                              default-settings)))))
+                         (append base
+                                 (map (lambda (p)
+                                        (or (and (or resuming? forking?)
+                                                 (assq (car p) settings-before-default))
+                                            p))
+                                      (remove (lambda (p) (assq (car p) base))
+                                              default-settings))))))
         ;; A new run fixes the length of its decay; a resumed run keeps
         ;; the one in its checkpoint.
-        (if (and (not resuming?) (eq? (alist-ref 'total-steps merged) 'auto))
+        (if (and (not resuming?) (not forking?) (eq? (alist-ref 'total-steps merged) 'auto))
             (alist-update 'total-steps
                           (* (alist-ref 'batches merged) (alist-ref 'n-sup merged))
                           merged)
@@ -397,7 +513,12 @@
                       halt-exploration: (setting 'halt-exploration)
                       lambda-consistency: (setting 'lambda-consistency)
                       lambda-smoothness: (setting 'lambda-smoothness)
+                      learning-rate-scales: (setting 'learning-rate-scales)
+                      max-update-ratio: (setting 'max-update-ratio)
+                      max-update-ratio-steps: (setting 'max-update-ratio-steps)
+                      ce-loss-weight: (setting 'ce-loss-weight)
                       gradient-monitor: monitor
+                      update-monitor: update-forwarder
                       rng: (make-rng (setting 'explore-seed))
                       backend: (setting 'backend))))
 
@@ -405,13 +526,32 @@
 ;;; Run
 ;;; ==================================================================
 
+;; Counts the batches in a row at the plateau of the cross-entropy.
+(define plateau-watch
+  (make-plateau-watch (log (exact->inexact (setting 'size)))
+                      patience: (setting 'collapse-patience)
+                      warn-after: (setting 'collapse-warning)))
+
+;; The health monitor, made once the model exists (#f without health).
+;; The trainer reports its updates to it through this forwarder, which
+;; can be given to the trainer before the model is made or loaded.
+(define health-monitor #f)
+
+(define update-forwarder
+  (object ((record-update! self step params)
+           (when health-monitor (record-update! health-monitor step params)))))
+
 (create-directory out-dir #t)
 
 (define-values (train-set test-set)
   (if resuming?
       (values (read-sudoku-dataset (out-file "train.cbor"))
               (read-sudoku-dataset (out-file "test.cbor")))
-      (let-values (((train test) (make-datasets)))
+      (let-values (((train test)
+                    (if forking?
+                        (values (read-sudoku-dataset (make-pathname from-dir "train.cbor"))
+                                (read-sudoku-dataset (make-pathname from-dir "test.cbor")))
+                        (make-datasets))))
         (with-output-to-file (out-file "settings.scm") (lambda () (write settings) (newline)))
         (write-sudoku-dataset (out-file "train.cbor") train)
         (write-sudoku-dataset (out-file "test.cbor") test)
@@ -426,11 +566,12 @@
 (define test-puzzles (sudoku-dataset-puzzles test-set))
 
 (define-values (trainer start-batch data-rng order)
-  (if resuming?
+  (if (or resuming? forking?)
       (let-values (((trainer extra)
                     (load-trm-checkpoint
-                     (out-file "checkpoint.cbor")
+                     (if forking? from (out-file "checkpoint.cbor"))
                      gradient-monitor: monitor
+                     update-monitor: update-forwarder
                      ;; A total-steps given again replaces the saved decay length.
                      overrides: (append
                                  (match (assq 'total-steps arguments)
@@ -441,7 +582,14 @@
                                  ;; A backend given again switches the run's backend.
                                  (match (assq 'backend arguments)
                                    (#f '())
-                                   (('backend . backend) `((backend . ,backend))))))))
+                                   (('backend . backend) `((backend . ,backend))))
+                                 ;; A fork's changes to the trainer.
+                                 (if forking?
+                                     (filter-map (lambda (p)
+                                                   (let ((name (alist-ref (car p) fork-settings)))
+                                                     (and name (cons name (cdr p)))))
+                                                 arguments)
+                                     '())))))
         (values trainer
                 (alist-ref 'batch extra)
                 (rng-from-state (alist-ref 'rng-state extra))
@@ -460,7 +608,7 @@
   (register-crunch-codegen-backend!))
 
 (printf "~A ~A: ~A training and ~A held-out ~Ax~A puzzles, ~A parameters~%"
-        (if resuming? "Resuming" "Starting") out-dir
+        (cond (resuming? "Resuming") (forking? "Forking") (else "Starting")) out-dir
         (vector-length train-puzzles) (length test-puzzles)
         (sudoku-shape-size shape) (sudoku-shape-size shape)
         (trm-parameter-count (trm-config model)))
@@ -472,9 +620,15 @@
                      (setting 'calibration-target))
             ""))
 (printf "  backend ~A~%" backend)
-(when resuming?
-  (printf "  from batch ~A, learning-rate decay ending at optimizer step ~A~%" start-batch
+(when (or resuming? forking?)
+  (printf "  from ~Abatch ~A, learning-rate decay ending at optimizer step ~A~%"
+          (if forking? (sprintf "~A, " from) "") start-batch
           (alist-ref 'total-steps (trainer-settings trainer))))
+(when forking?
+  (for-each (lambda (p)
+              (when (assq (car p) fork-settings)
+                (printf "  ~A ~S~%" (car p) (cdr p))))
+            arguments))
 
 (define (next-batch order)
   ;; The indices of the next batch and the rest of the epoch's order.
@@ -583,16 +737,94 @@
   (record-states! batch records)
   (record-gain! batch))
 
-(define (save! batch order)
+(define (save! batch order #!optional (name "checkpoint.cbor"))
   (save-trm-checkpoint (out-file "checkpoint.tmp") trainer
                        extra: `((batch . ,batch)
                                 (rng-state . ,(rng-state data-rng))
                                 (order . ,order)))
-  (rename-file (out-file "checkpoint.tmp") (out-file "checkpoint.cbor") #t))
+  (rename-file (out-file "checkpoint.tmp") (out-file name) #t))
+
+(define (keep-checkpoint! batch order)
+  ;; checkpoint-B.cbor for the batches listed in checkpoint-keep.
+  (when (and (setting 'checkpoint-keep) (memv batch (setting 'checkpoint-keep)))
+    (save! batch order (sprintf "checkpoint-~A.cbor" batch))))
+
+(define probe-puzzles
+  (map (lambda (p) (sudoku-grid->tokens (sudoku-puzzle-grid p)))
+       (take (vector->list train-puzzles) (min (setting 'probe-size) (vector-length train-puzzles)))))
+
+(when (setting 'health)
+  (set! health-monitor
+    (make-trm-health-monitor model probe-puzzles
+                             backend: backend
+                             until: (setting 'health-until)
+                             every: (setting 'diagnose-every)
+                             sublayer-every: (setting 'sublayer-every)
+                             plateau: (log (exact->inexact (setting 'size))))))
+
+(define (field-text x)
+  (cond ((not x) "-")
+        ((number? x) (fmt x))
+        ((list? x) (map field-text x))
+        (else x)))
+
+(define (record-health! batch records)
+  ;; Probes the model when the batch is due and writes early.tsv,
+  ;; updates.tsv and sublayers.tsv.
+  (when health-monitor
+    (let* ((start (current-process-milliseconds))
+           (row (health-record! health-monitor batch records)))
+      (when row
+        (let* ((get (lambda (k) (alist-ref k row)))
+               (ends (lambda (k) (let ((xs (get k))) (list (first xs) (last xs)))))
+               (seconds (/ (- (current-process-milliseconds) start) 1000.0)))
+          (apply append-row (out-file "early.tsv")
+                 '("batch" "opt-step" "ce" "y-spread" "ratio-min" "ratio-median" "ratio-max"
+                   "ratio-max-parameter" "y-rank-first" "y-rank-last" "z-rank-first" "z-rank-last"
+                   "gain-first" "gain-last" "cycle-z-first" "cycle-x-first" "cycle-ratio-first"
+                   "cycle-z-last" "cycle-x-last" "cycle-ratio-last" "embedding-rank" "status"
+                   "reasons" "y-rank" "z-rank" "gain" "probe-seconds")
+                 (map field-text
+                      (append (list batch (trainer-step trainer) (get 'ce) (get 'y-spread)
+                                    (get 'ratio-min) (get 'ratio-median) (get 'ratio-max)
+                                    (get 'ratio-max-parameter))
+                              (ends 'y-rank) (ends 'z-rank) (ends 'gain)
+                              (get 'cycle-first) (get 'cycle-last)
+                              (list (get 'embedding-rank) (get 'status)
+                                    (if (null? (get 'reasons))
+                                        "-"
+                                        (string-intersperse (get 'reasons) "; "))
+                                    (get 'y-rank) (get 'z-rank) (get 'gain) seconds))))
+          (for-each (lambda (u)
+                      (append-row (out-file "updates.tsv") '("batch" "parameter" "mean" "max")
+                                  batch (car u) (field-text (cadr u)) (field-text (caddr u))))
+                    (get 'updates))
+          (for-each (lambda (s)
+                      (append-row (out-file "sublayers.tsv") '("batch" "part" "spread")
+                                  batch (car s) (field-text (cdr s))))
+                    (or (get 'sublayers) '()))
+          (unless (eq? (get 'status) 'healthy)
+            (printf "  health batch ~A: ~A (~A)~%" batch (get 'status)
+                    (string-intersperse (get 'reasons) "; "))
+            (flush-output)))))))
 
 (define start-time (current-seconds))
 
-(unless resuming? (record-gain! 0))
+(define (stop-collapsed! batch)
+  ;; Reports a collapsed run in collapsed.txt and on the output, and
+  ;; exits with status 2.
+  (let ((text (sprintf "Collapsed at batch ~A: the mean cross-entropy has been at the plateau ln ~A = ~A for ~A batches, since batch ~A.~%The checkpoint of batch ~A is saved.  Collapse is less likely with a lower learning-rate, a longer warmup or a bound on the early updates (max-update-ratio, max-update-ratio-steps).~%"
+                       batch (setting 'size) (fmt (log (exact->inexact (setting 'size))))
+                       (plateau-streak plateau-watch) (plateau-since plateau-watch) batch)))
+    (with-output-to-file (out-file "collapsed.txt") (lambda () (display text)))
+    (display text)
+    (flush-output)
+    (exit 2)))
+
+(unless resuming?
+  (record-gain! start-batch)
+  (record-health! start-batch '())
+  (keep-checkpoint! start-batch order))
 
 (let loop ((b start-batch) (order order))
   (cond
@@ -630,6 +862,17 @@
                                                                  (gradient-stats-of r)))
                                           records)))
                      (batch-issues records))
+        (record-health! b records)
+        (let ((status (plateau-observe! plateau-watch b
+                                        (mean (map (lambda (r) (field r 'ce)) records)))))
+          (when (and (eq? status 'warning)
+                     (= (plateau-streak plateau-watch) (setting 'collapse-warning)))
+            (printf "  warning, batch ~A: the cross-entropy has been at the plateau ln ~A since batch ~A~%"
+                    b (setting 'size) (plateau-since plateau-watch))
+            (flush-output))
+          (when (eq? status 'collapsed)
+            (save! b order)
+            (stop-collapsed! b)))
         (when (zero? (modulo b 10))
           (printf "batch ~A: ~A step(s), loss ~A, exact ~A -> ~A, ~A s~%"
                   b (length records)
@@ -638,6 +881,7 @@
           (flush-output))
         (when (zero? (modulo b (setting 'checkpoint-every)))
           (save! b order))
+        (keep-checkpoint! b order)
         (when (and (setting 'diagnose-every)
                    (zero? (modulo b (setting 'diagnose-every)))
                    (not (zero? (modulo b (setting 'eval-every)))))

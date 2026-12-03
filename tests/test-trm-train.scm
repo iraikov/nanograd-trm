@@ -554,4 +554,135 @@
                  (raises? (lambda () (load-trm-checkpoint file))))
     (delete-file* file)))
 
+;;; ==================================================================
+;;; Scaled updates and the weight of the cross-entropy
+;;; ==================================================================
+
+(define (param-ref model path)
+  (tree-ref (vars-params (trm-vars model)) path))
+
+(define (difference a b) (map - a b))
+
+(define (norm xs) (sqrt (apply + (map (lambda (x) (* x x)) xs))))
+
+(define (one-step model . options)
+  ;; The parameters of MODEL before and after one supervision step.
+  (let ((before (params->lists model))
+        (trainer (apply make-trm-trainer model learning-rate: 1e-2 options)))
+    (trm-train-batch! trainer batch)
+    (values before (params->lists model))))
+
+(define (all-close? as bs tol)
+  (every (lambda (a b) (close? a b tol)) as bs))
+
+(test-group "Scaled Updates"
+  (let*-values (((m0) (make-test-model n-sup: 1))
+                ((m1) (make-test-model n-sup: 1))
+                ((m2) (make-test-model n-sup: 1))
+                ((b0 a0) (one-step m0))
+                ((b1 a1) (one-step m1 learning-rate-scales: '(("q-head" 0.0))))
+                ((b2 a2) (one-step m2 learning-rate-scales: '(("q-head/w" 0.5) ("q-head" 2.0)))))
+    (let* ((paths (map car (tree-paths (vars-params (trm-vars m0)))))
+           (index (lambda (path) (list-index (lambda (p) (equal? p path)) paths)))
+           (qw (index '(q-head weight)))
+           (qb (index '(q-head bias)))
+           (others (remove (lambda (i) (memv i (list qw qb))) (iota (length paths)))))
+      (test-assert "the unscaled run moves the halting head"
+        (> (norm (difference (list-ref a0 qw) (list-ref b0 qw))) 0))
+      (test "a factor 0 freezes the halting head's weight" (list-ref b1 qw) (list-ref a1 qw))
+      (test "and its bias" (list-ref b1 qb) (list-ref a1 qb))
+      (test "and leaves the other parameters as without scaling"
+            (map (lambda (i) (list-ref a0 i)) others) (map (lambda (i) (list-ref a1 i)) others))
+      (test-assert "a factor 0.5 halves the update of the weight"
+        (all-close? (difference (list-ref a2 qw) (list-ref b2 qw))
+                    (map (lambda (d) (* 0.5 d)) (difference (list-ref a0 qw) (list-ref b0 qw)))
+                    1e-12))
+      (test-assert "the first matching prefix wins: the bias takes factor 2"
+        (all-close? (difference (list-ref a2 qb) (list-ref b2 qb))
+                    (map (lambda (d) (* 2.0 d)) (difference (list-ref a0 qb) (list-ref b0 qb)))
+                    1e-12))))
+
+  (let*-values (((m) (make-test-model n-sup: 1))
+                ((before after) (one-step m max-update-ratio: 1e-3)))
+    (test-assert "each update is at most 1e-3 of its parameter's norm"
+      (every (lambda (b a)
+               (or (zero? (norm b))
+                   (<= (norm (difference a b)) (* (+ 1e-3 1e-12) (norm b)))))
+             before after))
+    (test-assert "and a parameter that was 0 is updated as it is"
+      (every (lambda (b a) (or (positive? (norm b)) (positive? (norm a)))) before after)))
+
+  (let* ((m (make-test-model n-sup: 1))
+         (trainer (make-trm-trainer m learning-rate: 1e-2
+                                    max-update-ratio: 1e-3 max-update-ratio-steps: 1))
+         (within? (lambda (before after)
+                    (every (lambda (b a)
+                             (or (zero? (norm b))
+                                 (<= (norm (difference a b)) (* (+ 1e-3 1e-12) (norm b)))))
+                           before after)))
+         (w0 (params->lists m))
+         (w1 (begin (trm-train-batch! trainer batch) (params->lists m)))
+         (w2 (begin (trm-train-batch! trainer batch) (params->lists m))))
+    (test-assert "with max-update-ratio-steps 1 the first update is bounded"
+      (within? w0 w1))
+    (test-assert "and the second is not" (not (within? w1 w2))))
+
+  (let*-values (((m0) (make-test-model n-sup: 1))
+                ((m1) (make-test-model n-sup: 1))
+                ((b0 a0) (one-step m0))
+                ((b1 a1) (one-step m1 max-update-ratio: 1e-3 max-update-ratio-steps: 0)))
+    (test "max-update-ratio-steps 0 bounds no update" a0 a1))
+
+  (test-assert "max-update-ratio-steps must be a count"
+    (raises? (lambda () (make-trm-trainer (make-test-model) max-update-ratio: 1e-3
+                                          max-update-ratio-steps: 1.5))))
+
+  (let ((m (make-test-model n-sup: 1)))
+    (test-assert "learning-rate-scales must be (prefix factor) lists"
+      (raises? (lambda () (make-trm-trainer m learning-rate-scales: '(("q-head" . 0.0)))))))
+  (test-assert "max-update-ratio must be positive"
+    (raises? (lambda () (make-trm-trainer (make-test-model) max-update-ratio: 0)))))
+
+(test-group "Weight of the Cross-Entropy"
+  (let*-values (((m0) (make-test-model n-sup: 1))
+                ((m1) (make-test-model n-sup: 1))
+                ((m2) (make-test-model n-sup: 1)))
+    (let* ((r0 (trm-train-batch! (make-trm-trainer m0 learning-rate: 1e-2) batch))
+           (before (data->list (param-ref m1 '(lm-head weight))))
+           (r1 (trm-train-batch! (make-trm-trainer m1 learning-rate: 1e-2 weight-decay: 0.0
+                                                   ce-loss-weight: 0.0)
+                                 batch))
+           (r2 (trm-train-batch! (make-trm-trainer m2 learning-rate: 1e-2 ce-loss-weight: 2.0)
+                                 batch)))
+      (test "the records report the unweighted cross-entropy"
+            (field (car r0) 'ce) (field (car r2) 'ce))
+      (test-assert "the loss counts the weighted one"
+        (close? (field (car r2) 'loss) (+ (field (car r0) 'loss) (field (car r0) 'ce)) 1e-12))
+      (test "without the cross-entropy and weight decay the output head stays"
+            before (data->list (param-ref m1 '(lm-head weight))))))
+  (test-assert "the am backend refuses a weight other than 1"
+    (raises? (lambda () (make-trm-trainer (make-test-model) backend: 'am ce-loss-weight: 0.0)))))
+
+(test-group "Checkpoints with Scaled Updates"
+  (let* ((file "test-trm-train-scaled.cbor")
+         (model (make-test-model n-sup: 1))
+         (trainer (make-trm-trainer model learning-rate: 1e-2
+                                    learning-rate-scales: '(("q-head" 0.0))
+                                    max-update-ratio: 0.5)))
+    (trm-train-batch! trainer batch)
+    (save-trm-checkpoint file trainer)
+    (let-values (((loaded extra) (load-trm-checkpoint file)))
+      (test "the settings are kept" (trainer-settings trainer) (trainer-settings loaded))
+      (test "training continues exactly"
+            (begin (trm-train-batch! trainer batch) (params->lists model))
+            (begin (trm-train-batch! loaded batch) (params->lists (trainer-model loaded)))))
+    (let-values (((changed extra)
+                  (load-trm-checkpoint file overrides: '((learning-rate-scales . ())
+                                                         (max-update-ratio . #f)
+                                                         (halt-loss-weight . 0.0)))))
+      (test "overrides replace them" '(() #f 0.0)
+            (map (lambda (k) (field (trainer-settings changed) k))
+                 '(learning-rate-scales max-update-ratio halt-loss-weight))))
+    (delete-file* file)))
+
 (test-exit)

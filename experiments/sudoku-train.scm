@@ -108,8 +108,7 @@
 ;;; and a step is several times faster, but every batch size compiles
 ;;; once on first use (one to three minutes at 6x6 and 9x9): training
 ;;; batches run padded to powers of two up to batch, and evaluation runs
-;;; chunks of 64 puzzles and the remainder.  The consistency and
-;;; smoothness losses need backend=strict.  Given again on resuming, it
+;;; chunks of 64 puzzles and the remainder.  Given again on resuming, it
 ;;; switches the backend of the run from there on; the checkpoint keeps
 ;;; the choice.
 ;;;
@@ -141,6 +140,15 @@
 ;;; See nanograd-trm-health for the definitions.  The probe runs on the
 ;;; run's backend; with backend=am it compiles two functions for the
 ;;; probe's size.  A status other than healthy is printed; the run goes on.
+;;;
+;;; Loss and halting: cross-entropy=stablemax trains with stablemax
+;;; probabilities instead of softmax (as the TRM reference code does for
+;;; Sudoku).  halt-exploration=P holds a puzzle that would halt back with
+;;; probability P to a random minimum step from 2 to n-sup;
+;;; halt-exploration-rule=per-step (the default, the reference rule) draws
+;;; that minimum anew at every step, per-problem once per puzzle and batch.
+;;; A run whose settings.scm predates halt-exploration-rule used
+;;; per-problem and keeps it when resumed or forked.  See make-trm-trainer.
 ;;;
 ;;; Updates: learning-rate-scales=((PREFIX FACTOR) ...) multiplies the
 ;;; learning rate of every parameter whose path starts with PREFIX, a
@@ -247,6 +255,8 @@
     (ema . 0.999)
     (halt-loss-weight . 1.0)
     (halt-exploration . 0.1)    ; probability of a random minimum halting step
+    (halt-exploration-rule . per-step) ; per-step (reference) or per-problem: when it is drawn
+    (cross-entropy . softmax)   ; softmax or stablemax probabilities in the cross-entropy
     (explore-seed . 4)
     (lambda-consistency . 0.0)  ; weight of the consistency loss on the z history
     (lambda-smoothness . 0.0)   ; weight of the smoothness loss on the z history
@@ -301,7 +311,7 @@
 ;; Settings whose default turns on a change to training, with the
 ;; values of runs started before they existed.
 (define settings-before-default
-  '((max-update-ratio . #f) (max-update-ratio-steps . #f)))
+  '((max-update-ratio . #f) (max-update-ratio-steps . #f) (halt-exploration-rule . per-problem)))
 
 ;; Settings that may change when a run is resumed.
 (define resumable-settings
@@ -511,6 +521,8 @@
                       ema-decay: (setting 'ema)
                       halt-loss-weight: (setting 'halt-loss-weight)
                       halt-exploration: (setting 'halt-exploration)
+                      halt-exploration-rule: (setting 'halt-exploration-rule)
+                      cross-entropy: (setting 'cross-entropy)
                       lambda-consistency: (setting 'lambda-consistency)
                       lambda-smoothness: (setting 'lambda-smoothness)
                       learning-rate-scales: (setting 'learning-rate-scales)

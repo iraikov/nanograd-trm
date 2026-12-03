@@ -24,11 +24,15 @@
 ;;; gradients.
 ;;;
 ;;; The loss is the one of the strict trainer (nanograd-trm-train):
-;;;   CE + halt-loss-weight BCE,
-;;; with the cross-entropy summed over the rows of the (B L, V) logits
-;;; with row weight w / (sum of the problem's weights * B), and the
-;;; binary cross-entropy of the halting logit averaged over the B
-;;; problems.  The halting target of a problem is computed in the
+;;;   CE + halt-loss-weight BCE
+;;;      + lambda-consistency consistency + lambda-smoothness smoothness,
+;;; with the cross-entropy (softmax or stablemax) summed over the rows of
+;;; the (B L, V) logits with row weight w / (sum of the problem's
+;;; weights * B), and the binary cross-entropy of the halting logit
+;;; averaged over the B problems.  The consistency and smoothness terms
+;;; act on the n latent states of the live recursion, which stay inside
+;;; the program; each of their mean squared distances is a mean over the
+;;; problems of the batch, so the padding rows do not count.  The halting target of a problem is computed in the
 ;;; program: 1 when at every counted position the target token has the
 ;;; largest logit (a tie counts as correct), else 0, without gradient.
 
@@ -51,11 +55,11 @@
    yasos
    nanograd-autograd
    nanograd-spec
-   (only array-morphisms-core morph-from-list)
+   (only array-morphisms-core morph-from-list morph-shape morph-dtype)
    (only array-morphisms-basic-ops morph< morph-cast)
    (prefix array-morphisms-grad am:)
    (only nanograd-array-morphisms make-am-function am-function-call get-or-make-lazy
-         lazy-tensor-morph-variable am-cross-entropy-loss
+         lazy-tensor-morph-variable am-cross-entropy-loss am-stablemax-cross-entropy-loss
          am-binary-cross-entropy-with-logits am-argmax-correct)
    nanograd-trm
    )
@@ -67,6 +71,9 @@
   (define (arg args name) (cdr (assq name args)))
 
   (define (mv t) (lazy-tensor-morph-variable t))
+
+  (define (var-shape v) (vector->list (morph-shape (am:var-value v))))
+  (define (var-dtype v) (morph-dtype (am:var-value v)))
 
   (define (scalar x dtype)
     (am:make-var (morph-from-list (list (exact->inexact x)) '(1) dtype) #f))
@@ -109,32 +116,79 @@
   ;;; Compiled functions
   ;;; ==================================================================
 
-  (define (make-trm-train-function model #!key (halt-loss-weight 1.0))
+  ;; The mean over the valid problems of the mean square of the entries
+  ;; of the variable D (B, L, D): sum_b valid_b sum (d_b^2) / (sum_b
+  ;; valid_b * L * D), 0 when no problem is valid.
+  (define (valid-mean-square d valid)
+    (let* ((shape (var-shape d))
+           (dtype (var-dtype d))
+           (per-problem (am:var-sum (am:var* d d) '(1 2))))
+      (am:var/ (am:var-sum (am:var* valid per-problem))
+               (am:var+ (am:var* (am:var-sum valid) (scalar (* (cadr shape) (caddr shape)) dtype))
+                        (scalar 1e-30 dtype)))))
+
+  ;; The consistency and smoothness terms of the latent states HISTORY
+  ;; (variables, oldest first), as in nanograd-self-supervised-losses:
+  ;; sums over adjacent pairs and triples of mean squared distances.
+  (define (history-consistency history valid)
+    (fold (lambda (a b acc) (am:var+ acc (valid-mean-square (am:var- a b) valid)))
+          (scalar 0.0 (var-dtype (car history)))
+          (drop-right history 1) (cdr history)))
+
+  (define (history-smoothness history valid)
+    (if (< (length history) 3)
+        (scalar 0.0 (var-dtype (car history)))
+        (fold (lambda (a b c acc)
+                (am:var+ acc (valid-mean-square (am:var- (am:var+ c a) (am:var+ b b)) valid)))
+              (scalar 0.0 (var-dtype (car history)))
+              (drop-right history 2) (drop-right (cdr history) 1) (cddr history))))
+
+  (define (make-trm-train-function model #!key (halt-loss-weight 1.0) (cross-entropy 'softmax)
+                                   (lambda-consistency 0.0) (lambda-smoothness 0.0))
     "The compiled supervision step of MODEL (see the module comment).
      Arguments: vars, the variable tree; tokens (B, L), the token ids;
      y and z (B, L, D); targets (B L), the target token ids; row-weights
      (B L), the weight of each position in the cross-entropy; counted
      (B L), 1 at the positions that count for the halting target; valid
-     (B), the weight of each problem in the halting loss.  Outputs: loss,
-     ce, halt-loss, logits (B, L, V), q (B), y and z (the next states)
-     and solved (B), the halting targets.  The gradient is taken with
-     respect to the parameters in vars."
+     (B), the weight of each problem in the halting loss, 1 for the
+     problems of the batch and 0 for padding rows.  Outputs: loss, ce,
+     halt-loss, consistency, smoothness, logits (B, L, V), q (B), y and z
+     (the next states) and solved (B), the halting targets.  The gradient
+     is taken with respect to the parameters in vars.
+
+     CROSS-ENTROPY is 'softmax or 'stablemax.  The weights of the loss
+     terms are part of the program; the consistency and smoothness terms
+     enter it only when their weight is positive (their outputs are 0
+     otherwise)."
+    (unless (memq cross-entropy '(softmax stablemax))
+      (error 'make-trm-train-function "cross-entropy must be softmax or stablemax"
+             cross-entropy))
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
-           (V (trm-config-vocab-size config)))
+           (V (trm-config-vocab-size config))
+           (history? (or (> lambda-consistency 0) (> lambda-smoothness 0)))
+           (ce-loss (case cross-entropy
+                      ((softmax) am-cross-entropy-loss)
+                      ((stablemax) am-stablemax-cross-entropy-loss))))
       (make-am-function
        (lambda (args)
          (let* ((vars (arg args 'vars))
                 (tokens (arg args 'tokens))
                 (B (car (tensor-shape tokens)))
                 (x (trm-embed model tokens vars: vars)))
-           (let-values (((y z logits q) (trm-deep-recursion model x (arg args 'y) (arg args 'z)
-                                                            vars: vars)))
+           (let-values (((y z logits q history)
+                         (if history?
+                             (trm-deep-recursion/history model x (arg args 'y) (arg args 'z)
+                                                         vars: vars)
+                             (let-values (((y z logits q)
+                                           (trm-deep-recursion model x (arg args 'y) (arg args 'z)
+                                                               vars: vars)))
+                               (values y z logits q '())))))
              (let* ((rows (reshape logits (list (* B L) V)))
-                    (ce (am-cross-entropy-loss rows (arg args 'targets)
-                                               weights: (arg args 'row-weights)
-                                               reduction: 'sum))
+                    (ce (ce-loss rows (arg args 'targets)
+                                 weights: (arg args 'row-weights)
+                                 reduction: 'sum))
                     (correct (mv (am-argmax-correct rows (arg args 'targets))))
                     (counted (am:var-stop-gradient (mv (arg args 'counted))))
                     ;; counted positions predicted wrong, per problem
@@ -147,8 +201,23 @@
                                                       dtype)
                                           #f)))
                     (halt (am-binary-cross-entropy-with-logits q solved weights: (arg args 'valid)))
-                    (loss (am:var+ (mv ce) (am:var* (scalar halt-loss-weight dtype) (mv halt)))))
+                    (valid (am:var-stop-gradient (mv (arg args 'valid))))
+                    (states (map mv history))
+                    (consistency (if (> lambda-consistency 0)
+                                     (history-consistency states valid)
+                                     (scalar 0.0 dtype)))
+                    (smoothness (if (> lambda-smoothness 0)
+                                    (history-smoothness states valid)
+                                    (scalar 0.0 dtype)))
+                    (loss (fold (lambda (weight term acc)
+                                  (if (> weight 0)
+                                      (am:var+ acc (am:var* (scalar weight dtype) term))
+                                      acc))
+                                (am:var+ (mv ce) (am:var* (scalar halt-loss-weight dtype) (mv halt)))
+                                (list lambda-consistency lambda-smoothness)
+                                (list consistency smoothness))))
                `((loss . ,loss) (ce . ,ce) (halt-loss . ,halt)
+                 (consistency . ,consistency) (smoothness . ,smoothness)
                  (logits . ,logits) (q . ,q) (y . ,y) (z . ,z) (solved . ,solved))))))
        wrt: '(vars) loss: 'loss name: 'trm-train-step)))
 
@@ -198,7 +267,8 @@
      (B, L, D) states.  The batch runs padded to (trm-am-bucket-size B
      LARGEST), LARGEST defaulting to B.  The gradients are written into the
      gradient vectors of the model's parameters.  Returns an association
-     list of strict tensors: loss, ce, halt-loss (shape (1)), and logits
+     list of strict tensors: loss, ce, halt-loss, consistency, smoothness
+     (shape (1)), and logits
      (B, L, V), q (B), y and z (B, L, D) and solved (B), without the padding
      rows; these are copies, safe to keep across calls."
     (let* ((config (trm-config model))
@@ -226,10 +296,10 @@
       (let-values (((outs grads) (am-function-call f bindings install-grads?: #t)))
         (map (lambda (name)
                (let ((t (arg outs name)))
-                 (cons name (if (memq name '(loss ce halt-loss))
+                 (cons name (if (memq name '(loss ce halt-loss consistency smoothness))
                                 (copy-rows t #f)
                                 (copy-rows t B)))))
-             '(loss ce halt-loss logits q y z solved)))))
+             '(loss ce halt-loss consistency smoothness logits q y z solved)))))
 
   (define (copy-rows t n)
     "The first N entries along the first axis of the strict tensor T, in

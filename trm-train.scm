@@ -360,6 +360,8 @@
                             (ema-decay 0.999)
                             (halt-loss-weight 1.0)
                             (halt-exploration 0.0)
+                            (halt-exploration-rule 'per-step)
+                            (cross-entropy 'softmax)
                             (rng #f)
                             (lambda-consistency 0.0)
                             (lambda-smoothness 0.0)
@@ -384,6 +386,13 @@
      (#f: none).  The loss of a supervision step is
        CE-LOSS-WEIGHT CE + HALT-LOSS-WEIGHT BCE
           + LAMBDA-CONSISTENCY consistency + LAMBDA-SMOOTHNESS smoothness
+     (the TRM reference code weights the halting loss by 0.5).
+     CROSS-ENTROPY selects the probabilities of the cross-entropy:
+     'softmax, or 'stablemax (stablemax-cross-entropy-loss of
+     nanograd-autograd), whose probabilities grow linearly in the logits
+     and cannot saturate; the reference code trains Sudoku with it.  The
+     predictions and the halting target do not depend on the choice,
+     since both transforms preserve the order of the logits.
      INITIAL-STEP is the optimizer step count to start from, used when
      resuming from a checkpoint.
 
@@ -395,7 +404,8 @@
      most the batch's size).  The halting target is then computed in the
      program, where a tie for the largest logit counts as correct; the
      statistics of the records are computed as on the strict path.  The
-     'am backend does not support the consistency and smoothness terms.
+     consistency and smoothness terms are computed in the program as
+     well, over the problems of the batch without the padding rows.
 
      GRADIENT-MONITOR, when given, is a gradient monitor of
      nanograd-diagnostics (make-gradient-monitor).  It records the
@@ -431,11 +441,17 @@
      Halting exploration: a problem leaves the batch when its halting
      logit is positive and it has had at least its minimum number of
      steps.  The minimum is 1, except that with probability
-     HALT-EXPLORATION it is drawn uniformly from 2 .. N_sup, once per
-     problem and batch, from the generator RNG (from make-rng; #f:
-     CHICKEN's global generator).  Without exploration a model that
-     halts early is never trained on its later steps, and its answers
-     can drift when all N_sup steps are run at evaluation.
+     HALT-EXPLORATION it is drawn uniformly from 2 .. N_sup, from the
+     generator RNG (from make-rng; #f: CHICKEN's global generator).
+     HALT-EXPLORATION-RULE says when the minimum is drawn: 'per-step
+     (the reference rule) draws a new minimum for every active problem
+     at every supervision step, so a problem ready to halt at step s is
+     held back with probability HALT-EXPLORATION (N_sup - s) / (N_sup -
+     1), mostly for one step; 'per-problem draws it once per problem and
+     batch, and holds the problem back to that step.  Without
+     exploration a model that halts early is never trained on its later
+     steps, and its answers can drift when all N_sup steps are run at
+     evaluation.
 
      Operations:
        (trm-train-batch! trainer examples)
@@ -480,9 +496,11 @@
       (error 'make-trm-trainer "not a TRM model" model))
     (unless (memq backend '(strict am))
       (error 'make-trm-trainer "backend must be strict or am" backend))
-    (when (and (eq? backend 'am) (or (> lambda-consistency 0) (> lambda-smoothness 0)))
-      (error 'make-trm-trainer
-             "the am backend does not support the consistency and smoothness losses"))
+    (unless (memq halt-exploration-rule '(per-step per-problem))
+      (error 'make-trm-trainer "halt-exploration-rule must be per-step or per-problem"
+             halt-exploration-rule))
+    (unless (memq cross-entropy '(softmax stablemax))
+      (error 'make-trm-trainer "cross-entropy must be softmax or stablemax" cross-entropy))
     (when (and (eq? backend 'am) (not (= ce-loss-weight 1)))
       (error 'make-trm-trainer "the am backend does not support a cross-entropy weight"
              ce-loss-weight))
@@ -532,6 +550,8 @@
                        (ema-decay . ,ema-decay)
                        (halt-loss-weight . ,halt-loss-weight)
                        (halt-exploration . ,halt-exploration)
+                       (halt-exploration-rule . ,halt-exploration-rule)
+                       (cross-entropy . ,cross-entropy)
                        (lambda-consistency . ,lambda-consistency)
                        (lambda-smoothness . ,lambda-smoothness)
                        (learning-rate-scales . ,learning-rate-scales)
@@ -561,11 +581,15 @@
                                        (if (zero? total) 0.0 (/ wi (* total B))))
                                      w)))
                             examples))
-               (ce (cross-entropy-loss (reshape logits (list (* B L) V))
-                                       (constant dtype (append-map trm-example-targets examples)
-                                                 (list (* B L)))
-                                       from-logits: #t reduction: 'sum
-                                       mask: (list->dtype-vector dtype row-weights))))
+               (rows (reshape logits (list (* B L) V)))
+               (targets (constant dtype (append-map trm-example-targets examples)
+                                  (list (* B L))))
+               (mask (list->dtype-vector dtype row-weights))
+               (ce (case cross-entropy
+                     ((softmax) (cross-entropy-loss rows targets from-logits: #t
+                                                    reduction: 'sum mask: mask))
+                     ((stablemax) (stablemax-cross-entropy-loss rows targets
+                                                                reduction: 'sum mask: mask)))))
           (let loop ((es examples) (ps predicted) (counted 0) (correct 0) (solved '()))
             (if (pair? es)
                 (let-values (((c k all?) (score (car es) (car ps))))
@@ -624,6 +648,13 @@
             (+ 2 (min (- n-sup 2) (inexact->exact (floor (* (- n-sup 1) (rng-uniform rng))))))
             1))
 
+      ;; The minimum halting steps of the problems ACTIVE at step S, given
+      ;; those drawn before (MIN-STEPS, one per active problem).
+      (define (minimum-halt-steps active min-steps s)
+        (if (or (eq? halt-exploration-rule 'per-problem) (= s 1))
+            min-steps
+            (map (lambda (e) (minimum-halt-step)) active)))
+
       ;; One supervision step on the problems ACTIVE with the states Y and
       ;; Z, leaving the gradients in the parameters.  Returns the next
       ;; states, the halting logits, the step's statistics and per
@@ -640,7 +671,10 @@
                (values y-next z-next q stats solved))))
           ((am)
            (unless am-step
-             (set! am-step (make-trm-train-function model halt-loss-weight: halt-loss-weight)))
+             (set! am-step (make-trm-train-function model halt-loss-weight: halt-loss-weight
+                                                    cross-entropy: cross-entropy
+                                                    lambda-consistency: lambda-consistency
+                                                    lambda-smoothness: lambda-smoothness)))
            (let* ((out (trm-am-train-step am-step model
                                           (map trm-example-tokens active)
                                           (map trm-example-targets active)
@@ -653,8 +687,8 @@
                        `((loss . ,(value 'loss))
                          (ce . ,(value 'ce))
                          (halt-loss . ,(value 'halt-loss))
-                         (consistency . 0.0)
-                         (smoothness . 0.0)
+                         (consistency . ,(value 'consistency))
+                         (smoothness . ,(value 'smoothness))
                          (cell-accuracy . ,(ratio correct counted))
                          (exact-accuracy . ,(ratio (apply + solved) (length active))))
                        solved))))))
@@ -679,9 +713,10 @@
                     (let*-values (((health) (and gradient-monitor
                                                  (record-step! gradient-monitor step params)))
                                   ((norm lr) (update!))
+                                  ((mins) (minimum-halt-steps active min-steps s))
                                   ((halts) (map (lambda (q m) (and (positive? q) (>= s m)))
                                                 (dtype-vector->list dtype (tensor-data q))
-                                                min-steps))
+                                                mins))
                                   ((keep) (filter-map (lambda (h i) (and (not h) i))
                                                       halts (iota (length active)))))
                       (loop (+ s 1)
@@ -701,7 +736,7 @@
                                             (y-change . ,y-change) (z-change . ,z-change))
                                           (if health `((gradient-health . ,health)) '()))
                                   records)
-                            (filter-map (lambda (h m) (and (not h) m)) halts min-steps)))))))))
+                            (filter-map (lambda (h m) (and (not h) m)) halts mins)))))))))
 
       (object
        ((trm-trainer? self) #t)
@@ -867,7 +902,13 @@
 
   ;; Trainer settings that checkpoints saved before them do not hold.
   (define later-settings
-    '(backend learning-rate-scales max-update-ratio max-update-ratio-steps ce-loss-weight))
+    '(backend learning-rate-scales max-update-ratio max-update-ratio-steps ce-loss-weight
+      halt-exploration-rule cross-entropy))
+
+  ;; Values of later settings that differ from the trainer's default,
+  ;; for checkpoints saved before the setting existed.
+  (define settings-before-default
+    '((backend . strict) (halt-exploration-rule . per-problem)))
 
   (define (load-trm-checkpoint filepath #!key (schedule #f) (gradient-monitor #f)
                                (update-monitor #f) (overrides '()))
@@ -882,9 +923,11 @@
      cosine decay of a run that is trained further, or ((backend . am))
      to continue it on compiled supervision steps; the step count, the
      optimizer state and the EMA are kept.  The settings backend,
-     learning-rate-scales, max-update-ratio, max-update-ratio-steps and
-     ce-loss-weight may be given for checkpoints saved before they
-     existed."
+     learning-rate-scales, max-update-ratio, max-update-ratio-steps,
+     ce-loss-weight, halt-exploration-rule and cross-entropy may be given
+     for checkpoints saved before they existed.  Such checkpoints load
+     with the behaviour they were trained with: backend 'strict,
+     halt-exploration-rule 'per-problem and softmax cross-entropy."
     (let* ((ckpt (read-checkpoint filepath
                                   format: trm-checkpoint-format
                                   version: trm-checkpoint-version))
@@ -904,16 +947,16 @@
                                      (error 'load-trm-checkpoint
                                             "not a trainer setting" (car entry))))
                                  overrides)
-                       (append
-                        (map (lambda (entry) (or (assq (car entry) overrides) entry))
-                             (if (and (assq 'backend overrides) (not (assq 'backend saved)))
-                                 (cons '(backend . strict) saved)
-                                 saved))
-                        (filter (lambda (entry)
-                                  (and (not (eq? (car entry) 'backend))
-                                       (memq (car entry) later-settings)
-                                       (not (assq (car entry) saved))))
-                                overrides))))
+                       (let ((saved (append saved
+                                            (remove (lambda (entry) (assq (car entry) saved))
+                                                    settings-before-default))))
+                         (append
+                          (map (lambda (entry) (or (assq (car entry) overrides) entry))
+                               saved)
+                          (filter (lambda (entry)
+                                    (and (memq (car entry) later-settings)
+                                         (not (assq (car entry) saved))))
+                                  overrides)))))
            (custom? (checkpoint-ref settings 'custom-schedule)))
       (when (and custom? (not schedule))
         (error 'load-trm-checkpoint

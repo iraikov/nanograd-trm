@@ -3,9 +3,10 @@
 ;;;; Tests for TRM training and evaluation (nanograd-trm-train):
 ;;;; examples, trainer settings, one training step lowering the loss,
 ;;;; supervision-step records, the gradient monitor, the learning-rate
-;;;; schedule, halting (halted problems leave the batch), the
-;;;; self-supervised terms, evaluation, learning a small task, and
-;;;; checkpoints that continue training exactly.
+;;;; schedule, halting (halted problems leave the batch), the two rules
+;;;; of halting exploration, stablemax cross-entropy, the self-supervised
+;;;; terms, evaluation, learning a small task, and checkpoints that
+;;;; continue training exactly.
 
 (import scheme
         (chicken base)
@@ -16,7 +17,7 @@
         (srfi 4)
         test
         yasos
-        (only cbor write-cbor-file)
+        (only cbor write-cbor-file read-cbor-file)
         nanograd-autograd
         nanograd-spec
         nanograd-optimizer
@@ -335,7 +336,108 @@
                                     rng: (make-rng 21))))
     (set-halt-bias! model 5.0)
     (test "probability 0: halting at step 1 as before" 1
-          (length (trm-train-batch! trainer batch)))))
+          (length (trm-train-batch! trainer batch))))
+  (test "the rule is per-step by default" 'per-step
+        (alist-ref 'halt-exploration-rule (trainer-settings (make-trm-trainer (make-test-model)))))
+  (test-assert "an unknown rule"
+    (raises? (lambda () (make-trm-trainer (make-test-model) halt-exploration-rule: 'per-batch)))))
+
+;; The halting counts per step of PROBLEMS problems that would all halt
+;; at once, under full exploration with RULE, drawn as the trainer draws:
+;; at the start of the batch one minimum per problem, and with the
+;; per-step rule a new one for every remaining problem at every later
+;; step, each from two uniform numbers of a generator made with SEED.
+(define (simulated-halts rule seed problems n-sup)
+  (let* ((rng (make-rng seed))
+         (draw (lambda ()
+                 (rng-uniform rng)    ; the exploration coin, always below 1
+                 (+ 2 (min (- n-sup 2) (inexact->exact (floor (* (- n-sup 1) (rng-uniform rng)))))))))
+    (let loop ((s 1) (mins (list-tabulate problems (lambda (i) (draw)))) (counts '()))
+      (if (or (> s n-sup) (null? mins))
+          (reverse counts)
+          (let* ((mins (if (and (eq? rule 'per-step) (> s 1)) (map (lambda (m) (draw)) mins) mins))
+                 (halts (map (lambda (m) (>= s m)) mins)))
+            (loop (+ s 1)
+                  (filter-map (lambda (h m) (and (not h) m)) halts mins)
+                  (cons (count identity halts) counts)))))))
+
+(test-group "Halting Exploration Rules"
+  (let* ((n-sup 6)
+         (problems (concatenate (make-list 6 batch)))
+         (halts (lambda (rule seed)
+                  (let* ((model (make-test-model n-sup: n-sup))
+                         (trainer (make-trm-trainer model ema-decay: #f halt-exploration: 1.0
+                                                    halt-exploration-rule: rule
+                                                    rng: (make-rng seed))))
+                    (set-halt-bias! model 5.0)
+                    (map (lambda (r) (field r 'halted)) (trm-train-batch! trainer problems))))))
+    (for-each
+     (lambda (rule)
+       (test (sprintf "~a: halting steps as the rule draws them" rule)
+             (simulated-halts rule 31 (length problems) n-sup)
+             (halts rule 31)))
+     '(per-step per-problem))
+    (test-assert "the two rules hold problems back differently"
+      (not (equal? (halts 'per-step 31) (halts 'per-problem 31))))))
+
+(test-group "Stablemax Cross-Entropy"
+  (let* ((model (make-test-model n-sup: 1))
+         (copy (make-trm (make-test-config n-sup: 1)
+                         vars: (vars-map (lambda (t) (make-base-tensor (list->f64vector (data->list t))
+                                                                        (tensor-shape t) 'f64 #f))
+                                         (trm-vars model))))
+         (trainer (make-trm-trainer model ema-decay: #f cross-entropy: 'stablemax))
+         (r (car (trm-train-batch! trainer batch))))
+    (let-values (((y0 z0) (trm-initial-state copy batch-size: 2)))
+      (let-values (((y z logits q) (trm-deep-recursion copy (trm-embed copy (map trm-example-tokens batch))
+                                                       y0 z0)))
+        ;; The trainer's row weights: w / (sum of the problem's weights * B)
+        (let ((ce (stablemax-cross-entropy-loss
+                   (reshape logits (list (* 2 L) V))
+                   (make-base-tensor (list->f64vector (map exact->inexact
+                                                           (append-map trm-example-targets batch)))
+                                     (list (* 2 L)) 'f64 #f)
+                   reduction: 'sum
+                   mask: (f64vector 0.125 0.125 0.125 0.125
+                                    (/ 1.0 6) (/ 1.0 6) 0.0 (/ 1.0 6)))))
+          (test-assert "the record is the stablemax cross-entropy of the logits"
+            (close? (field r 'ce) (car (data->list ce)) 1e-12)))))
+    (test "the setting is kept" 'stablemax (alist-ref 'cross-entropy (trainer-settings trainer)))
+    (test "softmax by default" 'softmax
+          (alist-ref 'cross-entropy (trainer-settings (make-trm-trainer (make-test-model)))))
+    (test-assert "an unknown cross-entropy"
+      (raises? (lambda () (make-trm-trainer (make-test-model) cross-entropy: 'sparsemax)))))
+  (let* ((model (make-test-model n-sup: 2 seed: 3))
+         (trainer (make-trm-trainer model learning-rate: 1e-2 ema-decay: #f cross-entropy: 'stablemax))
+         (first (field (car (trm-train-batch! trainer batch)) 'ce)))
+    (do ((k 0 (+ k 1))) ((= k 15)) (trm-train-batch! trainer batch))
+    (test-assert "training lowers it" (< (field (car (trm-train-batch! trainer batch)) 'ce) first))))
+
+;; Rewrites the checkpoint FILE as if saved before the trainer settings
+;; KEYS existed.
+(define (drop-saved-settings! file keys)
+  (let* ((data (read-cbor-file file))
+         (trainer (alist-ref 'trainer data))
+         (settings (remove (lambda (p) (memq (car p) keys)) (alist-ref 'settings trainer))))
+    (write-cbor-file file (alist-update 'trainer (alist-update 'settings settings trainer) data))))
+
+(test-group "Checkpoints Saved Before the Exploration Rule"
+  (let* ((file "test-trm-train-rule.cbor")
+         (trainer (make-trm-trainer (make-test-model n-sup: 3) halt-exploration: 0.5
+                                    rng: (make-rng 8))))
+    (trm-train-batch! trainer batch)
+    (save-trm-checkpoint file trainer)
+    (drop-saved-settings! file '(halt-exploration-rule cross-entropy))
+    (let-values (((old extra) (load-trm-checkpoint file))
+                 ((given extra2) (load-trm-checkpoint file overrides: '((halt-exploration-rule . per-step)
+                                                                        (cross-entropy . stablemax)))))
+      (test "they load with the per-problem rule they used" 'per-problem
+            (alist-ref 'halt-exploration-rule (trainer-settings old)))
+      (test "and softmax" 'softmax (alist-ref 'cross-entropy (trainer-settings old)))
+      (test "the settings may be given for them" '(per-step stablemax)
+            (map (lambda (k) (alist-ref k (trainer-settings given)))
+                 '(halt-exploration-rule cross-entropy))))
+    (delete-file* file)))
 
 (test-group "Self-Supervised Terms"
   (let* ((model (make-test-model n-sup: 1))

@@ -13,7 +13,7 @@
 
  (author "Ivan Raikov")
 
- (synopsis "An implementation of the TRM algorithm in the nanograd framework.")
+ (synopsis "An implementation of the Tiny Recursive Models (TRM) algorithm in the nanograd framework.")
 
  (components (extension nanograd-gradient-detach (source "gradient-detach.scm")
                         (csc-options "-O3" "-d1"))

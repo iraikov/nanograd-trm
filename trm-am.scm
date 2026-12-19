@@ -42,6 +42,7 @@
    make-trm-eval-function
    trm-am-eval-function
    trm-am-train-step
+   trm-am-train-bindings
    trm-am-deep-recursion
    trm-am-bucket-size
    )
@@ -61,6 +62,7 @@
    (only nanograd-array-morphisms make-am-function am-function-call get-or-make-lazy
          lazy-tensor-morph-variable am-cross-entropy-loss am-stablemax-cross-entropy-loss
          am-binary-cross-entropy-with-logits am-argmax-correct)
+   (only array-morphisms-device-array device-array? device-array-shape)
    nanograd-trm
    )
 
@@ -144,7 +146,8 @@
               (drop-right history 2) (drop-right (cdr history) 1) (cddr history))))
 
   (define (make-trm-train-function model #!key (halt-loss-weight 1.0) (cross-entropy 'softmax)
-                                   (lambda-consistency 0.0) (lambda-smoothness 0.0))
+                                   (lambda-consistency 0.0) (lambda-smoothness 0.0)
+                                   (donate '()))
     "The compiled supervision step of MODEL (see the module comment).
      Arguments: vars, the variable tree; tokens (B, L), the token ids;
      y and z (B, L, D); targets (B L), the target token ids; row-weights
@@ -159,7 +162,11 @@
      CROSS-ENTROPY is 'softmax or 'stablemax.  The weights of the loss
      terms are part of the program; the consistency and smoothness terms
      enter it only when their weight is positive (their outputs are 0
-     otherwise)."
+     otherwise).
+
+     DONATE lists pairs (output . argument), as for make-am-function, such
+     as ((y . y) (z . z)): on bindings placed on a device, the next states
+     may then be written over the device arrays of the current ones."
     (unless (memq cross-entropy '(softmax stablemax))
       (error 'make-trm-train-function "cross-entropy must be softmax or stablemax"
              cross-entropy))
@@ -219,7 +226,7 @@
                `((loss . ,loss) (ce . ,ce) (halt-loss . ,halt)
                  (consistency . ,consistency) (smoothness . ,smoothness)
                  (logits . ,logits) (q . ,q) (y . ,y) (z . ,z) (solved . ,solved))))))
-       wrt: '(vars) loss: 'loss name: 'trm-train-step)))
+       wrt: '(vars) scalar-output: 'loss name: 'trm-train-step donate: donate)))
 
   (define (make-trm-eval-function model)
     "The compiled deep recursion of MODEL without gradients.  Arguments:
@@ -259,18 +266,28 @@
                         (make-list (* (- rows (length token-lists)) L) 0))
                 (list rows L))))
 
-  (define (trm-am-train-step f model token-lists target-lists weight-lists y z
-                             #!key (largest #f))
-    "Runs the training function F of MODEL on one supervision step of B
-     problems: TOKEN-LISTS and TARGET-LISTS, lists of B lists of L token
-     ids; WEIGHT-LISTS, B lists of L position weights; Y and Z, strict
-     (B, L, D) states.  The batch runs padded to (trm-am-bucket-size B
-     LARGEST), LARGEST defaulting to B.  The gradients are written into the
-     gradient vectors of the model's parameters.  Returns an association
-     list of strict tensors: loss, ce, halt-loss, consistency, smoothness
-     (shape (1)), and logits
-     (B, L, V), q (B), y and z (B, L, D) and solved (B), without the padding
-     rows; these are copies, safe to keep across calls."
+  (define (padded-state who name s rows)
+    "The state S, a strict (B, L, D) tensor padded with zero rows up to
+     ROWS problems, or a device array of ROWS problems, kept as it is."
+    (if (device-array? s)
+        (if (= (car (device-array-shape s)) rows)
+            s
+            (error who (sprintf "the device array ~a has ~a rows; the batch runs at ~a"
+                                name (car (device-array-shape s)) rows)))
+        (padded-rows s rows)))
+
+  (define (trm-am-train-bindings model token-lists y z target-lists weight-lists
+                                 #!key (largest #f))
+    "The bindings of the training function of MODEL for one supervision
+     step of B problems, padded to (trm-am-bucket-size B LARGEST) rows,
+     LARGEST defaulting to B: vars, the model's variable tree; tokens,
+     targets, row-weights, counted and valid, from TOKEN-LISTS and
+     TARGET-LISTS (lists of B lists of L token ids) and WEIGHT-LISTS (B
+     lists of L position weights); and the states Y and Z.  A strict
+     state of B problems is padded with zero rows; a device array, such as
+     the donated state of the previous call, must have the padded number
+     of rows already and is bound as it is.  Padding rows carry zero
+     weight, so they change neither the loss nor the gradients."
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
@@ -282,17 +299,32 @@
                           (let ((total (apply + w)))
                             (map (lambda (wi) (if (zero? total) 0.0 (/ wi (* total B)))) w)))
                         weight-lists))
-           (counted (append-map (lambda (w) (map (lambda (wi) (if (> wi 0) 1 0)) w)) weight-lists))
-           (bindings
-            `((vars . ,(trm-vars model))
-              (tokens . ,(token-tensor dtype token-lists rows))
-              (y . ,(padded-rows y rows))
-              (z . ,(padded-rows z rows))
-              (targets . ,(constant dtype (pad (concatenate target-lists) 0) (list (* rows L))))
-              (row-weights . ,(constant dtype (pad row-weights 0.0) (list (* rows L))))
-              (counted . ,(constant dtype (pad counted 0) (list (* rows L))))
-              (valid . ,(constant dtype (append (make-list B 1) (make-list (- rows B) 0))
-                                  (list rows))))))
+           (counted (append-map (lambda (w) (map (lambda (wi) (if (> wi 0) 1 0)) w)) weight-lists)))
+      `((vars . ,(trm-vars model))
+        (tokens . ,(token-tensor dtype token-lists rows))
+        (y . ,(padded-state 'trm-am-train-bindings 'y y rows))
+        (z . ,(padded-state 'trm-am-train-bindings 'z z rows))
+        (targets . ,(constant dtype (pad (concatenate target-lists) 0) (list (* rows L))))
+        (row-weights . ,(constant dtype (pad row-weights 0.0) (list (* rows L))))
+        (counted . ,(constant dtype (pad counted 0) (list (* rows L))))
+        (valid . ,(constant dtype (append (make-list B 1) (make-list (- rows B) 0))
+                            (list rows))))))
+
+  (define (trm-am-train-step f model token-lists target-lists weight-lists y z
+                             #!key (largest #f))
+    "Runs the training function F of MODEL on one supervision step of B
+     problems: TOKEN-LISTS and TARGET-LISTS, lists of B lists of L token
+     ids; WEIGHT-LISTS, B lists of L position weights; Y and Z, strict
+     (B, L, D) states.  The batch runs padded to (trm-am-bucket-size B
+     LARGEST), LARGEST defaulting to B (see trm-am-train-bindings).  The
+     gradients are written into the gradient vectors of the model's
+     parameters.  Returns an association list of strict tensors: loss,
+     ce, halt-loss, consistency, smoothness (shape (1)), and logits
+     (B, L, V), q (B), y and z (B, L, D) and solved (B), without the padding
+     rows; these are copies, safe to keep across calls."
+    (let ((B (length token-lists))
+          (bindings (trm-am-train-bindings model token-lists y z target-lists weight-lists
+                                           largest: largest)))
       (let-values (((outs grads) (am-function-call f bindings install-grads?: #t)))
         (map (lambda (name)
                (let ((t (arg outs name)))

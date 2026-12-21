@@ -112,6 +112,20 @@
 ;;; switches the backend of the run from there on; the checkpoint keeps
 ;;; the choice.
 ;;;
+;;; Device: device=cuda or device=opencl trains on that GPU device
+;;; (backend=am is needed as well).  The parameters, the optimizer
+;;; moments, the EMA and the states of a batch stay on the device; each
+;;; supervision step reads back only the halting values and the scalars
+;;; of its record, and evaluation runs on the EMA parameters there.  The
+;;; GPU backend (the array-morphisms-gpu egg) is loaded only then.  A
+;;; device run needs max-update-ratio=#f while the bound would act
+;;; (before max-update-ratio-steps), and health=#f.  gradient-monitor=#f
+;;; leaves out the gradient monitor, whose health check otherwise copies
+;;; every step's gradients to the host (log.tsv then shows - for the
+;;; gradients' largest value and issues, and grads.tsv is not written).
+;;; device may be given again on resuming, to move a run to or from a
+;;; device.
+;;;
 ;;; Health: health=#t probes the live model on a fixed set of training
 ;;; puzzles (the first probe-size, unaugmented) and writes per batch, up to
 ;;; health-until and then every diagnose-every batches (and at batch 0 of
@@ -261,6 +275,8 @@
     (lambda-consistency . 0.0)  ; weight of the consistency loss on the z history
     (lambda-smoothness . 0.0)   ; weight of the smoothness loss on the z history
     (backend . strict)          ; strict, or am: compiled supervision steps and evaluation
+    (device . #f)               ; #f (host), cuda or opencl: train on that GPU device (backend am)
+    (gradient-monitor . #t)     ; check every step's gradients (on a device: copies them to the host)
     (eval-every . 100)
     (eval-train . 256)          ; training puzzles evaluated (unaugmented)
     (checkpoint-every . 100)
@@ -316,8 +332,8 @@
 ;; Settings that may change when a run is resumed.
 (define resumable-settings
   '(batches total-steps eval-every checkpoint-every diagnose-every target target-set
-    halt-threshold backend health health-until probe-size sublayer-every checkpoint-keep
-    collapse-warning collapse-patience))
+    halt-threshold backend device gradient-monitor health health-until probe-size sublayer-every
+    checkpoint-keep collapse-warning collapse-patience))
 
 ;; Settings that a fork may change as well, with the names of the
 ;; trainer settings they override.
@@ -369,6 +385,27 @@
             merged)))))
 
 (define (setting key) (alist-ref key settings))
+
+(unless (memq (setting 'device) '(#f cuda opencl))
+  (error "device must be #f, cuda or opencl" (setting 'device)))
+(when (and (setting 'device) (setting 'health))
+  (error "health=#t probes the model on the host after every update, which a device run does not support; give health=#f"))
+(when (and (setting 'device) (not resuming?) (not forking?) (not (eq? (setting 'backend) 'am)))
+  (error "device needs backend=am"))
+
+;; The GPU device of a device run, with its backend registered.  The GPU
+;; egg is loaded only here, so that host runs do not need it.
+(define device
+  (and (setting 'device)
+       (begin
+         (eval '(import (only array-morphisms-gpu-device open-gpu-device)
+                        (only array-morphisms-gpu-plan register-gpu-device-backend!)))
+         (let ((dev ((eval 'open-gpu-device) kind: (setting 'device))))
+           ((eval 'register-gpu-device-backend!) dev)
+           dev))))
+
+;; The gradient monitor given to the trainer, or #f.
+(define (trainer-monitor) (and (setting 'gradient-monitor) monitor))
 
 (define shape
   (case (setting 'size)
@@ -529,10 +566,11 @@
                       max-update-ratio: (setting 'max-update-ratio)
                       max-update-ratio-steps: (setting 'max-update-ratio-steps)
                       ce-loss-weight: (setting 'ce-loss-weight)
-                      gradient-monitor: monitor
-                      update-monitor: update-forwarder
+                      gradient-monitor: (trainer-monitor)
+                      update-monitor: (and (setting 'health) update-forwarder)
                       rng: (make-rng (setting 'explore-seed))
-                      backend: (setting 'backend))))
+                      backend: (setting 'backend)
+                      device: device)))
 
 ;;; ==================================================================
 ;;; Run
@@ -582,8 +620,9 @@
       (let-values (((trainer extra)
                     (load-trm-checkpoint
                      (if forking? from (out-file "checkpoint.cbor"))
-                     gradient-monitor: monitor
-                     update-monitor: update-forwarder
+                     gradient-monitor: (trainer-monitor)
+                     update-monitor: (and (setting 'health) update-forwarder)
+                     device: device
                      ;; A total-steps given again replaces the saved decay length.
                      overrides: (append
                                  (match (assq 'total-steps arguments)
@@ -631,7 +670,7 @@
                        (if (eq? step 'last) (setting 'n-sup) step))
                      (setting 'calibration-target))
             ""))
-(printf "  backend ~A~%" backend)
+(printf "  backend ~A~A~%" backend (if device (sprintf ", device ~A" (setting 'device)) ""))
 (when (or resuming? forking?)
   (printf "  from ~Abatch ~A, learning-rate decay ending at optimizer step ~A~%"
           (if forking? (sprintf "~A, " from) "") start-batch
@@ -668,7 +707,8 @@
     (map (lambda (name puzzles)
            (let ((r (sudoku-evaluate model puzzles vars: vars
                                      halt-threshold: (setting 'halt-threshold)
-                                     backend: backend)))
+                                     backend: backend
+                                     arrays: (and device (trainer-eval-arrays trainer)))))
              (append-line (out-file "eval.tsv") batch name
                           (fmt (alist-ref 'cell-accuracy r))
                           (fmt (alist-ref 'exact-accuracy r))
@@ -692,11 +732,18 @@
 (define (gradient-stats-of record)
   (alist-ref 'stats (alist-ref 'gradient-health record)))
 
+;; Whether the records carry the gradient monitor's health checks.
+(define (monitored? records)
+  (and (pair? records) (alist-ref 'gradient-health (car records)) #t))
+
 (define (batch-issues records)
-  ;; The distinct issues of the health checks of RECORDS, as text.
-  (let ((issues (delete-duplicates
-                 (append-map (lambda (r) (alist-ref 'issues (alist-ref 'gradient-health r)))
-                             records))))
+  ;; The distinct issues of the health checks of RECORDS, as text; - with
+  ;; none or without the gradient monitor.
+  (let ((issues (if (monitored? records)
+                    (delete-duplicates
+                     (append-map (lambda (r) (alist-ref 'issues (alist-ref 'gradient-health r)))
+                                 records))
+                    '())))
     (if (null? issues) "-" (string-intersperse (map symbol->string issues) ","))))
 
 (define (append-row file header . fields)
@@ -715,7 +762,11 @@
 
 (define (record-gradients! batch records)
   ;; The per-parameter gradient norms of each supervision step of the
-  ;; batch, and a summary of the monitor's recent history.
+  ;; batch, and a summary of the monitor's recent history; nothing
+  ;; without the gradient monitor.
+  (when (monitored? records) (record-gradients-monitored! batch records)))
+
+(define (record-gradients-monitored! batch records)
   (for-each (lambda (r)
               (for-each (lambda (ls)
                           (append-row (out-file "grads.tsv")
@@ -870,9 +921,11 @@
                      (- (current-seconds) start-time)
                      (fmt (mean (map (lambda (r) (field r 'grad-norm)) records)))
                      (fmt (apply max (map (lambda (r) (field r 'grad-norm)) records)))
-                     (fmt (apply max (map (lambda (r) (alist-ref 'global-inf-norm
-                                                                 (gradient-stats-of r)))
-                                          records)))
+                     (if (monitored? records)
+                         (fmt (apply max (map (lambda (r) (alist-ref 'global-inf-norm
+                                                                     (gradient-stats-of r)))
+                                              records)))
+                         "-")
                      (batch-issues records))
         (record-health! b records)
         (let ((status (plateau-observe! plateau-watch b

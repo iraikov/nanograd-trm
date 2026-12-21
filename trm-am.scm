@@ -35,6 +35,19 @@
 ;;; problems of the batch, so the padding rows do not count.  The halting target of a problem is computed in the
 ;;; program: 1 when at every counted position the target token has the
 ;;; largest logit (a tie counts as correct), else 0, without gradient.
+;;;
+;;; With statistics, the training function also gives the statistics of
+;;; a training record, over the problems of the batch (valid weight 1):
+;;; the counted positions and those predicted correctly, and three root
+;;; mean squares of each next state y and z (of its entries, of their
+;;; deviations from the mean over the problems, and of its change in the
+;;; step).  A training loop on a device then reads only scalars and the
+;;; halting values of each step.
+;;;
+;;; A batch may hold its problems at any rows of the padded batch: the
+;;; rows without a problem carry zero weight everywhere, like padding
+;;; rows.  A loop on a device keeps a halted problem's row in place this
+;;; way while the padded size does not change.
 
 (module nanograd-trm-am
   (
@@ -45,6 +58,7 @@
    trm-am-train-bindings
    trm-am-deep-recursion
    trm-am-bucket-size
+   trm-am-device-evaluation
    )
 
   (import
@@ -61,8 +75,10 @@
    (prefix array-morphisms-grad am:)
    (only nanograd-array-morphisms make-am-function am-function-call get-or-make-lazy
          lazy-tensor-morph-variable am-cross-entropy-loss am-stablemax-cross-entropy-loss
-         am-binary-cross-entropy-with-logits am-argmax-correct)
-   (only array-morphisms-device-array device-array? device-array-shape)
+         am-binary-cross-entropy-with-logits am-argmax-correct
+         am-function-place am-function-call/async morphism->srfi4)
+   (only array-morphisms-device-array device-array? device-array-shape device-array-free!
+         future-value)
    nanograd-trm
    )
 
@@ -145,9 +161,29 @@
               (scalar 0.0 (var-dtype (car history)))
               (drop-right history 2) (drop-right (cdr history) 1) (cddr history))))
 
+  ;; Three root mean squares of the next state S (B, L, D) over the rows
+  ;; of weight 1 in VALID (B), as variables: of its entries; of their
+  ;; deviations from the mean over those rows; and of its change from
+  ;; PREVIOUS.  Each is 0 when no row has weight 1.
+  (define (state-statistics s previous valid)
+    (let* ((shape (var-shape s))
+           (B (car shape))
+           (dtype (var-dtype s))
+           (s (am:var-stop-gradient s))
+           (previous (am:var-stop-gradient previous))
+           (rows (am:var+ (am:var-sum valid) (scalar 1e-30 dtype)))
+           (entries (am:var+ (am:var* (am:var-sum valid) (scalar (* (cadr shape) (caddr shape)) dtype))
+                             (scalar 1e-30 dtype)))
+           (weighted-squares (lambda (d) (am:var-sum (am:var* valid (am:var-sum (am:var* d d) '(1 2))))))
+           (mean (am:var/ (am:var-sum (am:var* (am:var-reshape valid (list B 1 1)) s) '(0)) rows))
+           (root (lambda (sum) (am:var-sqrt (am:var/ sum entries)))))
+      (values (root (weighted-squares s))
+              (root (weighted-squares (am:var- s mean)))
+              (root (weighted-squares (am:var- s previous))))))
+
   (define (make-trm-train-function model #!key (halt-loss-weight 1.0) (cross-entropy 'softmax)
                                    (lambda-consistency 0.0) (lambda-smoothness 0.0)
-                                   (donate '()))
+                                   (donate '()) (statistics? #f))
     "The compiled supervision step of MODEL (see the module comment).
      Arguments: vars, the variable tree; tokens (B, L), the token ids;
      y and z (B, L, D); targets (B L), the target token ids; row-weights
@@ -166,7 +202,15 @@
 
      DONATE lists pairs (output . argument), as for make-am-function, such
      as ((y . y) (z . z)): on bindings placed on a device, the next states
-     may then be written over the device arrays of the current ones."
+     may then be written over the device arrays of the current ones.
+
+     With STATISTICS? true there are eight more outputs, each of shape (1)
+     and computed over the problems of valid weight 1: cell-count, the
+     counted positions; cell-correct, those whose target token has the
+     largest logit (a tie counts as correct); and y-rms, y-spread,
+     y-change, z-rms, z-spread and z-change, the root mean squares of the
+     next states' entries, of their deviations from the mean over the
+     problems, and of their change from the states given."
     (unless (memq cross-entropy '(softmax stablemax))
       (error 'make-trm-train-function "cross-entropy must be softmax or stablemax"
              cross-entropy))
@@ -223,9 +267,18 @@
                                 (am:var+ (mv ce) (am:var* (scalar halt-loss-weight dtype) (mv halt)))
                                 (list lambda-consistency lambda-smoothness)
                                 (list consistency smoothness))))
-               `((loss . ,loss) (ce . ,ce) (halt-loss . ,halt)
-                 (consistency . ,consistency) (smoothness . ,smoothness)
-                 (logits . ,logits) (q . ,q) (y . ,y) (z . ,z) (solved . ,solved))))))
+               (append
+                `((loss . ,loss) (ce . ,ce) (halt-loss . ,halt)
+                  (consistency . ,consistency) (smoothness . ,smoothness)
+                  (logits . ,logits) (q . ,q) (y . ,y) (z . ,z) (solved . ,solved))
+                (if statistics?
+                    (let-values (((y-rms y-spread y-change) (state-statistics (mv y) (mv (arg args 'y)) valid))
+                                 ((z-rms z-spread z-change) (state-statistics (mv z) (mv (arg args 'z)) valid)))
+                      `((cell-count . ,(am:var-sum counted))
+                        (cell-correct . ,(am:var-sum (am:var* counted (am:var-stop-gradient correct))))
+                        (y-rms . ,y-rms) (y-spread . ,y-spread) (y-change . ,y-change)
+                        (z-rms . ,z-rms) (z-spread . ,z-spread) (z-change . ,z-change)))
+                    '()))))))
        wrt: '(vars) scalar-output: 'loss name: 'trm-train-step donate: donate)))
 
   (define (make-trm-eval-function model)
@@ -277,38 +330,64 @@
         (padded-rows s rows)))
 
   (define (trm-am-train-bindings model token-lists y z target-lists weight-lists
-                                 #!key (largest #f))
+                                 #!key (largest #f) (rows #f) (positions #f))
     "The bindings of the training function of MODEL for one supervision
-     step of B problems, padded to (trm-am-bucket-size B LARGEST) rows,
-     LARGEST defaulting to B: vars, the model's variable tree; tokens,
-     targets, row-weights, counted and valid, from TOKEN-LISTS and
-     TARGET-LISTS (lists of B lists of L token ids) and WEIGHT-LISTS (B
-     lists of L position weights); and the states Y and Z.  A strict
-     state of B problems is padded with zero rows; a device array, such as
-     the donated state of the previous call, must have the padded number
-     of rows already and is bound as it is.  Padding rows carry zero
-     weight, so they change neither the loss nor the gradients."
+     step of B problems, padded to ROWS rows, by default
+     (trm-am-bucket-size B LARGEST) with LARGEST defaulting to B: vars, the
+     model's variable tree; tokens, targets, row-weights, counted and
+     valid, from TOKEN-LISTS and TARGET-LISTS (lists of B lists of L token
+     ids) and WEIGHT-LISTS (B lists of L position weights); and the states
+     Y and Z.  Problem k takes row (list-ref POSITIONS k), POSITIONS being
+     increasing row numbers below ROWS, by default the first B rows.  A
+     strict state of B problems is padded with zero rows after them (only
+     with the default positions); a device array, such as the donated
+     state of the previous call, must have ROWS rows already and is bound
+     as it is.  Rows without a problem carry zero weight and token ids 0,
+     so they change neither the loss nor the gradients."
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
            (B (length token-lists))
-           (rows (trm-am-bucket-size B (or largest B)))
-           (pad (lambda (xs fill) (append xs (make-list (* (- rows B) L) fill))))
+           (rows (or rows (trm-am-bucket-size B (or largest B))))
+           (positions (or positions (iota B)))
+           (_ (check-positions 'trm-am-train-bindings positions B rows))
+           ;; The problems of each row, #f for an empty row.
+           (at (let ((v (make-vector rows #f)))
+                 (for-each (lambda (k p) (vector-set! v p k)) (iota B) positions)
+                 (vector->list v)))
+           (spread (lambda (lists fill)
+                     (let ((v (list->vector lists)))
+                       (append-map (lambda (k) (if k (vector-ref v k) (make-list L fill))) at))))
            (row-weights
-            (append-map (lambda (w)
-                          (let ((total (apply + w)))
-                            (map (lambda (wi) (if (zero? total) 0.0 (/ wi (* total B)))) w)))
-                        weight-lists))
-           (counted (append-map (lambda (w) (map (lambda (wi) (if (> wi 0) 1 0)) w)) weight-lists)))
+            (map (lambda (w)
+                   (let ((total (apply + w)))
+                     (map (lambda (wi) (if (zero? total) 0.0 (/ wi (* total B)))) w)))
+                 weight-lists))
+           (counted (map (lambda (w) (map (lambda (wi) (if (> wi 0) 1 0)) w)) weight-lists))
+           (state (lambda (name s)
+                    (if (or (device-array? s) (equal? positions (iota B)))
+                        (padded-state 'trm-am-train-bindings name s rows)
+                        (error 'trm-am-train-bindings
+                               (sprintf "the state ~a must be a device array of ~a rows when the problems take rows other than the first"
+                                        name rows))))))
       `((vars . ,(trm-vars model))
-        (tokens . ,(token-tensor dtype token-lists rows))
-        (y . ,(padded-state 'trm-am-train-bindings 'y y rows))
-        (z . ,(padded-state 'trm-am-train-bindings 'z z rows))
-        (targets . ,(constant dtype (pad (concatenate target-lists) 0) (list (* rows L))))
-        (row-weights . ,(constant dtype (pad row-weights 0.0) (list (* rows L))))
-        (counted . ,(constant dtype (pad counted 0) (list (* rows L))))
-        (valid . ,(constant dtype (append (make-list B 1) (make-list (- rows B) 0))
-                            (list rows))))))
+        (tokens . ,(constant dtype (spread token-lists 0) (list rows L)))
+        (y . ,(state 'y y))
+        (z . ,(state 'z z))
+        (targets . ,(constant dtype (spread target-lists 0) (list (* rows L))))
+        (row-weights . ,(constant dtype (spread row-weights 0.0) (list (* rows L))))
+        (counted . ,(constant dtype (spread counted 0) (list (* rows L))))
+        (valid . ,(constant dtype (map (lambda (k) (if k 1 0)) at) (list rows))))))
+
+  (define (check-positions who positions B rows)
+    (unless (and (list? positions) (= (length positions) B))
+      (error who (sprintf "positions must list one row for each of the ~a problems" B)))
+    (let loop ((ps positions) (prev -1))
+      (when (pair? ps)
+        (let ((p (car ps)))
+          (unless (and (integer? p) (exact? p) (> p prev) (< p rows))
+            (error who (sprintf "positions must be increasing row numbers below ~a, not ~a" rows positions)))
+          (loop (cdr ps) p)))))
 
   (define (trm-am-train-step f model token-lists target-lists weight-lists y z
                              #!key (largest #f))
@@ -365,5 +444,40 @@
                                           (y . ,y) (z . ,z))
                                       copy?: #t)))
         (values (arg outs 'y) (arg outs 'z) (arg outs 'logits) (arg outs 'q)))))
+
+  (define (fetched-tensor fut)
+    ;; The array future FUT taken, as a strict tensor without gradients.
+    (let ((m (future-value fut)))
+      (make-base-tensor (morphism->srfi4 m) (vector->list (morph-shape m)) (morph-dtype m) #f)))
+
+  (define (trm-am-device-evaluation f model arrays device token-lists y z)
+    "Deep recursions of the evaluation function F (from
+     make-trm-eval-function) of MODEL on DEVICE, with the variables given
+     by ARRAYS, an association list from the flat names of the leaves of
+     the model's variable tree (vars/params/..., see am-binding-leaves) to
+     device arrays of DEVICE, on the problems TOKEN-LISTS from the states
+     Y and Z (strict (B, L, D) tensors).  Returns two procedures: the
+     first runs the next deep recursion and returns the logits (B, L, V)
+     and the halting logits (B) as fresh strict tensors, keeping the
+     states on DEVICE; the second frees the states.  Only the logits and
+     the halting logits are copied from the device."
+    (let* ((dtype (tensor-dtype y))
+           (B (length token-lists))
+           (placed (am-function-place f `((vars . ,(trm-vars model))
+                                          (tokens . ,(token-tensor dtype token-lists B))
+                                          (y . ,y) (z . ,z))
+                                      device arrays: arrays))
+           (states '()))
+      (values
+       (lambda ()
+         (let-values (((outs grads completion)
+                       (am-function-call/async f placed fetch: '(logits q) replace: states)))
+           (for-each (lambda (s) (device-array-free! (cdr s))) states)
+           (set! states `((y . ,(cdr (assq 'y outs))) (z . ,(cdr (assq 'z outs)))))
+           (values (fetched-tensor (cdr (assq 'logits outs)))
+                   (fetched-tensor (cdr (assq 'q outs))))))
+       (lambda ()
+         (for-each (lambda (s) (device-array-free! (cdr s))) states)
+         (set! states '())))))
 
 ) ;; end module

@@ -132,11 +132,24 @@ See `examples/example-sudoku.scm` for a longer walk-through.
                         (weight-decay 1.0) (max-grad-norm 1.0) (ema-decay 0.999)
                         (halt-loss-weight 1.0)
                         (lambda-consistency 0.0) (lambda-smoothness 0.0)
-                        (backend 'strict))   ; or 'am
+                        (backend 'strict)    ; or 'am
+                        (device #f))         ; a device: train there (backend 'am)
 
 (trm-train-batch! trainer examples)          ; one batch; returns a record per step
 (trm-evaluate model examples #:key vars)     ; accuracy and halting steps
+(trainer-sync! trainer)                      ; device state to the host tensors
+(trm-evaluate model examples #:key backend arrays)
+                                             ; on device arrays, such as
+                                             ; (trainer-eval-arrays trainer)
 ```
+
+With `device:`, the parameters, the optimizer moments, the EMA and the
+states of a batch stay on the device for the whole run. Clipping, the
+AdamW step and the EMA update run there as one compiled function. Each
+supervision step reads back only the halting values and the scalars of
+its record. The device can be the host device, or a GPU device of an
+application that loads a GPU backend (the `array-morphisms-gpu` egg).
+nanograd-trm itself does not depend on that egg.
 
 ### Sudoku
 
@@ -172,11 +185,13 @@ OPENBLAS_NUM_THREADS=1 csi -s experiments/sudoku-train.scm out=runs/NAME key=val
 The header comment of each script lists its settings.
 
 For `backend=am`, also set `MALLOC_MMAP_THRESHOLD_=131072` so that freed
-buffers return to the system.
+buffers return to the system. `device=cuda` or `device=opencl` (with
+`backend=am`) trains on a GPU device; it loads the `array-morphisms-gpu`
+egg only then.
 
 ## Limitations
 
-- CPU only
+- Without the `array-morphisms-gpu` egg, CPU only
 - Each batch size of the compiled backend is compiled once on first use, which takes one to three minutes at 6x6 and 9x9
 
 ## License

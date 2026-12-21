@@ -38,6 +38,13 @@
 ;;; A checkpoint holds everything needed to continue training exactly:
 ;;; the configuration, the variables, the EMA parameters, the optimizer
 ;;; moments and step count, and the trainer's settings and step count.
+;;;
+;;; A trainer on a device keeps the parameters, the optimizer moments,
+;;; the EMA parameters and the states y and z of a batch on that device
+;;; for the whole run, and runs the clipping, the optimizer step and the
+;;; EMA update there as one compiled update function.  Each supervision
+;;; step reads back only the halting logits, the halting targets and the
+;;; scalars of the step's record.
 
 (module nanograd-trm-train
   (
@@ -49,6 +56,7 @@
    make-trm-trainer trm-trainer?
    trainer-model trainer-optimizer trainer-ema trainer-step
    trainer-settings trainer-eval-vars trainer-rng
+   trainer-device trainer-eval-arrays trainer-sync!
    trm-train-batch!
    record-update!
 
@@ -81,7 +89,15 @@
    (only nanograd-diagnostics record-step!)
    nanograd-trm
    (only nanograd-trm-am make-trm-train-function trm-am-train-step
-         trm-am-eval-function trm-am-deep-recursion)
+         trm-am-eval-function trm-am-deep-recursion trm-am-train-bindings
+         trm-am-bucket-size trm-am-device-evaluation)
+   (only nanograd-array-morphisms am-function-place am-function-call/async am-binding-leaves
+         morphism->srfi4)
+   (only nanograd-device-train make-device-train-state device-train-update! device-train-arrays
+         device-train-ema-arrays device-train-sync! make-device-row-gather)
+   (only array-morphisms-core make-morphism)
+   (only array-morphisms-device-array device? device-put device-copy device-get
+         device-array-free! device-array? device-array-device future-value)
    )
 
   ;;; ==================================================================
@@ -140,6 +156,10 @@
 
   (define (scalar-value t)
     (car (dtype-vector->list (tensor-dtype t) (tensor-data t))))
+
+  (define (tensor-array t)
+    ;; The host array over the data of the tensor T, sharing its vector.
+    (make-morphism (tensor-data t) (tensor-shape t) (tensor-dtype t)))
 
   (define (select-examples t indices)
     "The examples INDICES (a list of positions along the first axis) of
@@ -284,6 +304,9 @@
   (define-operation (trainer-settings trainer))
   (define-operation (trainer-rng trainer))
   (define-operation (trainer-eval-vars trainer))
+  (define-operation (trainer-device trainer))
+  (define-operation (trainer-eval-arrays trainer))
+  (define-operation (trainer-sync! trainer))
   (define-operation (trm-train-batch! trainer examples))
 
   (define (default-schedule learning-rate min-learning-rate warmup-steps total-steps)
@@ -372,7 +395,8 @@
                             (max-update-ratio-steps #f)
                             (ce-loss-weight 1.0)
                             (initial-step 0)
-                            (backend 'strict))
+                            (backend 'strict)
+                            (device #f))
     "A trainer for the TRM MODEL (from make-trm).
 
      The learning rate at optimizer step k (counted from 0) is
@@ -406,6 +430,29 @@
      statistics of the records are computed as on the strict path.  The
      consistency and smoothness terms are computed in the program as
      well, over the problems of the batch without the padding rows.
+
+     DEVICE, a device of array-morphisms-device-array, trains on that
+     device; it needs BACKEND 'am.  The parameters, the AdamW moments and
+     the EMA parameters are copied to the device on the first batch and
+     stay there; clipping, the optimizer step (with LEARNING-RATE-SCALES)
+     and the EMA update run there as one compiled update function
+     (make-device-train-state of nanograd-device-train), and so do the
+     states y and z of a batch.  A supervision step reads back the halting
+     logits, the halting targets and the scalars of its record, which the
+     program computes (cell counts and state statistics over the active
+     problems; a tie for the largest logit counts as correct).  A halted
+     problem keeps its row, with zero weight, while the batch's padded
+     size does not change; when it does, the active rows of y and z are
+     gathered into the smaller size on the device.  The halts are decided
+     on the host as without a device, with the same random draws.  The
+     model's tensors, the optimizer and the EMA on the host are copies
+     taken when trainer-sync! runs; trainer-model, trainer-optimizer,
+     trainer-ema, trainer-eval-vars and save-trm-checkpoint run it first.
+     MAX-UPDATE-RATIO (while its bound still acts: before
+     MAX-UPDATE-RATIO-STEPS, counted from INITIAL-STEP) and UPDATE-MONITOR
+     are not supported on a device,
+     and a GRADIENT-MONITOR copies every step's gradients to the host,
+     waiting for the device (a warning says so once).
 
      GRADIENT-MONITOR, when given, is a gradient monitor of
      nanograd-diagnostics (make-gradient-monitor).  It records the
@@ -468,6 +515,20 @@
                                     variables without EMA
        (trainer-rng trainer)        the generator for halting
                                     exploration (#f: the global one)
+       (trainer-device trainer)     DEVICE, or #f
+       (trainer-eval-arrays trainer)
+                                    on a device, the variables for
+                                    evaluation as device arrays: an
+                                    association list from the flat names
+                                    of the variable tree's leaves
+                                    (vars/params/...) to the EMA
+                                    parameters, or the parameters without
+                                    EMA, and the other leaves; #f without
+                                    a device
+       (trainer-sync! trainer)      on a device, copies the parameters,
+                                    the optimizer state and the EMA to the
+                                    host, waiting for the device; nothing
+                                    without a device
 
      Each supervision step record is an association list with the keys
        supervision-step  s, from 1
@@ -517,6 +578,15 @@
                      (>= max-update-ratio-steps 0)))
       (error 'make-trm-trainer "max-update-ratio-steps must be #f or a count"
              max-update-ratio-steps))
+    (when device
+      (unless (device? device)
+        (error 'make-trm-trainer "device: is not a device" device))
+      (unless (eq? backend 'am)
+        (error 'make-trm-trainer "device: trains with compiled supervision steps; give backend: 'am as well"))
+      (when (and max-update-ratio (or (not max-update-ratio-steps) (< initial-step max-update-ratio-steps)))
+        (error 'make-trm-trainer "max-update-ratio is not supported with device:, since the update runs on the device and the parameters before it are not kept; give max-update-ratio: #f, or start past max-update-ratio-steps"))
+      (when update-monitor
+        (error 'make-trm-trainer "update-monitor is not supported with device:, since it reads the parameters on the host after every update")))
     (let* ((config (trm-config model))
            (dtype (trm-config-dtype config))
            (L (trm-config-seq-len config))
@@ -561,7 +631,16 @@
                        (backend . ,backend)))
            ;; The compiled supervision step of the am backend, made on
            ;; first use.
-           (am-step #f))
+           (am-step #f)
+           ;; With a device: the training state, made on the first batch;
+           ;; the step's bindings placed there; the row gather of y and z;
+           ;; the initial states by batch size, ((B y0 . z0) ...); and
+           ;; whether the gradient monitor's warning was given.
+           (dstate #f)
+           (placed #f)
+           (row-gather #f)
+           (initial-states '())
+           (monitor-warned? #f))
 
       ;; The loss of one supervision step over the problems EXAMPLES, the
       ;; step's statistics, and per problem 1 if it is solved, else 0.  Each problem's cross-entropy is the
@@ -693,6 +772,177 @@
                          (exact-accuracy . ,(ratio (apply + solved) (length active))))
                        solved))))))
 
+      ;;; Training on a device
+
+      (define (device-state!)
+        (unless dstate
+          (set! dstate (make-device-train-state
+                        device `((vars . ,(trm-vars model))) optimizer
+                        max-grad-norm: max-grad-norm ema-decay: ema-decay
+                        ema-init: (if ema (am-binding-leaves (cons 'vars eval-vars)) '())
+                        learning-rate-scales: learning-rate-scales
+                        name: 'trm-update)))
+        dstate)
+
+      ;; The trainer's step count at the last sync, so that a sync after
+      ;; no update copies nothing.
+      (define synced-at #f)
+
+      (define (sync!)
+        (when (and dstate (not (eqv? synced-at step)))
+          (set! synced-at step)
+          (device-train-sync! dstate)
+          (when ema
+            (let ((targets (am-binding-leaves (cons 'vars eval-vars))))
+              (for-each (lambda (e) (device-get (cdr e) into: (tensor-data (cdr (assq (car e) targets)))))
+                        (device-train-ema-arrays dstate))))))
+
+      (define (eval-arrays)
+        (let* ((st (device-state!))
+               (emas (device-train-ema-arrays st)))
+          (map (lambda (a) (or (assq (car a) emas) a)) (device-train-arrays st))))
+
+      ;; Fresh device arrays holding the initial states of B problems.
+      (define (initial-device-states B)
+        (let ((e (or (assv B initial-states)
+                     (let-values (((y0 z0) (trm-initial-state model batch-size: B)))
+                       (let ((e (cons B (cons (device-put (tensor-array y0) device label: "initial y")
+                                              (device-put (tensor-array z0) device label: "initial z")))))
+                         (set! initial-states (cons e initial-states))
+                         e)))))
+          (values (device-copy (cadr e) label: "y") (device-copy (cddr e) label: "z"))))
+
+      ;; Copies the gradients GRADS (flat names to device arrays) into the
+      ;; gradients of the model's parameters, for the gradient monitor.
+      (define (install-host-gradients! grads)
+        (unless monitor-warned?
+          (set! monitor-warned? #t)
+          (warning "make-trm-trainer: the gradient monitor copies the gradients of every supervision step from the device to the host, waiting for the device"))
+        (for-each (lambda (l)
+                    (let ((g (assq (car l) grads)))
+                      (when g
+                        (let* ((t (cdr l))
+                               (n (apply * (tensor-shape t)))
+                               (current (tensor-grad t))
+                               (v (if (and current (= (vlength current) n))
+                                      current
+                                      (if (eq? (tensor-dtype t) 'f32) (make-f32vector n) (make-f64vector n)))))
+                          (device-get (cdr g) into: v)
+                          (unless (eq? v current) (set-grad! t v))))))
+                  (am-binding-leaves (cons 'vars (trm-vars model)))))
+
+      (define step-fetch
+        '(loss ce halt-loss consistency smoothness q solved cell-count cell-correct
+          y-rms y-spread y-change z-rms z-spread z-change))
+
+      ;; One supervision step on a device: the problems ACTIVE at rows
+      ;; POSITIONS of a batch of ROWS rows, with the states Y and Z (device
+      ;; arrays of ROWS rows).  Queues the step and the update, and takes
+      ;; the fetched values.  Returns the next states (device arrays), the
+      ;; halting logits and targets of the active problems, the record's
+      ;; statistics, the learning rate, the gradient norm (an array
+      ;; future) and the gradient monitor's record.
+      (define (device-supervision-step! active positions rows y z)
+        (unless am-step
+          (set! am-step (make-trm-train-function model halt-loss-weight: halt-loss-weight
+                                                 cross-entropy: cross-entropy
+                                                 lambda-consistency: lambda-consistency
+                                                 lambda-smoothness: lambda-smoothness
+                                                 donate: '((y . y) (z . z))
+                                                 statistics?: #t)))
+        (let* ((st (device-state!))
+               (bindings (trm-am-train-bindings model (map trm-example-tokens active) y z
+                                                (map trm-example-targets active)
+                                                (map position-weights active)
+                                                rows: rows positions: positions))
+               (batch (filter (lambda (b) (memq (car b) '(tokens targets row-weights counted valid)))
+                              bindings)))
+          (unless placed
+            (set! placed (am-function-place am-step bindings device arrays: (device-train-arrays st))))
+          (let-values (((outs grads completion)
+                        (am-function-call/async am-step placed fetch: step-fetch
+                                                replace: (append (device-train-arrays st)
+                                                                 `((y . ,y) (z . ,z))
+                                                                 batch))))
+            (when gradient-monitor (install-host-gradients! grads))
+            (let* ((health (and gradient-monitor (record-step! gradient-monitor step params)))
+                   (lr (learning-rate-at step))
+                   (norm (device-train-update! st grads learning-rate: lr)))
+              (for-each (lambda (g) (device-array-free! (cdr g))) grads)
+              (for-each (lambda (o)
+                          (unless (or (memq (car o) step-fetch) (memq (car o) '(y z)))
+                            (when (device-array? (cdr o)) (device-array-free! (cdr o)))))
+                        outs)
+              (set! step (+ step 1))
+              (let* ((taken (lambda (name) (morphism->srfi4 (future-value (cdr (assq name outs))))))
+                     (value (lambda (name) (vref (taken name) 0)))
+                     (q-rows (taken 'q))
+                     (solved-rows (taken 'solved))
+                     (q (map (lambda (p) (vref q-rows p)) positions))
+                     (solved (map (lambda (p) (if (> (vref solved-rows p) 0.5) 1 0)) positions)))
+                (values (cdr (assq 'y outs)) (cdr (assq 'z outs)) q solved
+                        `((loss . ,(value 'loss))
+                          (ce . ,(value 'ce))
+                          (halt-loss . ,(value 'halt-loss))
+                          (consistency . ,(value 'consistency))
+                          (smoothness . ,(value 'smoothness))
+                          (cell-accuracy . ,(ratio (value 'cell-correct) (value 'cell-count)))
+                          (exact-accuracy . ,(ratio (apply + solved) (length active))))
+                        lr norm health
+                        (map (lambda (name) (cons name (value name)))
+                             '(y-rms z-rms y-spread z-spread y-change z-change))))))))
+
+      (define (device-train-batch! examples)
+        (unless row-gather (set! row-gather (make-device-row-gather '(y z) name: 'trm-row-gather)))
+        (let ((B (length examples)))
+          (let-values (((y0 z0) (initial-device-states B)))
+            (let loop ((s 1) (active examples) (positions (iota B)) (rows B) (y y0) (z z0)
+                       (records '())
+                       (min-steps (map (lambda (e) (minimum-halt-step)) examples)))
+              (if (or (> s n-sup) (null? active))
+                  (begin
+                    (device-array-free! y)
+                    (device-array-free! z)
+                    ;; The gradient norms are taken last, so that no update
+                    ;; is waited for while the batch runs.
+                    (map (lambda (r)
+                           (map (lambda (e)
+                                  (if (eq? (car e) 'grad-norm)
+                                      (cons 'grad-norm (vref (morphism->srfi4 (future-value (cdr e))) 0))
+                                      e))
+                                r))
+                         (reverse records)))
+                  (let-values (((y z q solved stats lr norm health state-stats)
+                                (device-supervision-step! active positions rows y z)))
+                    (let* ((mins (minimum-halt-steps active min-steps s))
+                           (halts (map (lambda (q m) (and (positive? q) (>= s m))) q mins))
+                           (kept (filter-map (lambda (h p) (and (not h) p)) halts positions))
+                           (n (length kept))
+                           (next-rows (if (zero? n) rows (trm-am-bucket-size n B)))
+                           (record (append `((supervision-step . ,s)
+                                             (active . ,(length active))
+                                             (halted . ,(count identity halts))
+                                             (halted-solved
+                                              . ,(count (lambda (h k) (and h (= k 1))) halts solved)))
+                                           stats
+                                           `((grad-norm . ,norm)
+                                             (learning-rate . ,lr))
+                                           state-stats
+                                           (if health `((gradient-health . ,health)) '()))))
+                      (let-values (((y z positions)
+                                    (if (< next-rows rows)
+                                        (let ((out (row-gather `((y . ,y) (z . ,z))
+                                                               (append kept (make-list (- next-rows n) (car kept))))))
+                                          (device-array-free! y)
+                                          (device-array-free! z)
+                                          (values (cdr (assq 'y out)) (cdr (assq 'z out)) (iota n)))
+                                        (values y z kept))))
+                        (loop (+ s 1)
+                              (filter-map (lambda (h e) (and (not h) e)) halts active)
+                              positions next-rows y z
+                              (cons record records)
+                              (filter-map (lambda (h m) (and (not h) m)) halts mins))))))))))
+
       (define (train-batch! examples)
         (for-each (lambda (e)
                     (unless (trm-example? e)
@@ -701,6 +951,8 @@
                       (error 'trm-train-batch! "problem length differs from seq-len"
                              (length (trm-example-tokens e)) L)))
                   examples)
+        (if device
+            (device-train-batch! examples)
         (let-values (((y0 z0) (trm-initial-state model batch-size: (length examples))))
           (let loop ((s 1) (active examples) (y y0) (z z0) (records '())
                      (min-steps (map (lambda (e) (minimum-halt-step)) examples)))
@@ -736,17 +988,20 @@
                                             (y-change . ,y-change) (z-change . ,z-change))
                                           (if health `((gradient-health . ,health)) '()))
                                   records)
-                            (filter-map (lambda (h m) (and (not h) m)) halts mins)))))))))
+                            (filter-map (lambda (h m) (and (not h) m)) halts mins))))))))))
 
       (object
        ((trm-trainer? self) #t)
-       ((trainer-model self) model)
-       ((trainer-optimizer self) optimizer)
-       ((trainer-ema self) ema)
+       ((trainer-model self) (sync!) model)
+       ((trainer-optimizer self) (sync!) optimizer)
+       ((trainer-ema self) (sync!) ema)
        ((trainer-step self) step)
        ((trainer-settings self) settings)
-       ((trainer-eval-vars self) eval-vars)
+       ((trainer-eval-vars self) (sync!) eval-vars)
        ((trainer-rng self) rng)
+       ((trainer-device self) device)
+       ((trainer-eval-arrays self) (and device (eval-arrays)))
+       ((trainer-sync! self) (sync!))
        ((trm-train-batch! self examples) (train-batch! examples)))))
 
   ;;; ==================================================================
@@ -763,7 +1018,7 @@
     (if (= probability 0.5) 0.0 (log (/ probability (- 1 probability)))))
 
   (define (trm-evaluate model examples #!key (vars #f) (n-sup #f) (trace? #f)
-                        (confidence? #f) (halt-threshold 0.5) (backend 'strict))
+                        (confidence? #f) (halt-threshold 0.5) (backend 'strict) (arrays #f))
     "Evaluates MODEL on the list of trm-example records EXAMPLES as one
      batch, with the variables VARS (default the model's own; pass
      (trainer-eval-vars trainer) for the EMA parameters).  Every problem
@@ -772,7 +1027,12 @@
 
      BACKEND 'am runs each deep recursion as a compiled program
      (nanograd-trm-am), compiled once per model and number of problems;
-     'strict (the default) runs it on strict tensors.
+     'strict (the default) runs it on strict tensors.  With BACKEND 'am,
+     ARRAYS, when given, runs it on a device instead, with the variables
+     held there: an association list from the flat names of the leaves of
+     the model's variable tree to device arrays of one device, such as
+     (trainer-eval-arrays trainer).  The states stay on the device; only
+     the logits and the halting logits of each step are copied back.
 
      A problem halts at the first step whose halting probability
      sigmoid(q) exceeds HALT-THRESHOLD; the default 0.5 is the rule of
@@ -804,6 +1064,10 @@
                             otherwise #f"
     (unless (memq backend '(strict am))
       (error 'trm-evaluate "backend must be strict or am" backend))
+    (when (and arrays (not (eq? backend 'am)))
+      (error 'trm-evaluate "arrays: runs the compiled evaluation; give backend: 'am as well"))
+    (when (and arrays (not (and (pair? arrays) (every (lambda (a) (and (pair? a) (device-array? (cdr a)))) arrays))))
+      (error 'trm-evaluate "arrays: must be an association list from flat names to device arrays"))
     (let* ((config (trm-config model))
            (n-sup (or n-sup (trm-config-n-sup config)))
            (q-threshold (halt-logit-threshold halt-threshold))
@@ -812,15 +1076,23 @@
            (token-lists (map trm-example-tokens examples))
            (x (and (eq? backend 'strict) (trm-embed model token-lists vars: frozen)))
            (am-eval (and (eq? backend 'am) (trm-am-eval-function model)))
+           (on-device #f)
            (recursion (lambda (y z)
-                        (if am-eval
-                            (trm-am-deep-recursion am-eval (or vars (trm-vars model)) token-lists y z)
-                            (trm-deep-recursion model x y z vars: frozen))))
+                        (cond (on-device
+                               (let-values (((logits q) ((car on-device)))) (values y z logits q)))
+                              (am-eval
+                               (trm-am-deep-recursion am-eval (or vars (trm-vars model)) token-lists y z))
+                              (else (trm-deep-recursion model x y z vars: frozen)))))
            (exact (lambda (predicted)
                     (map (lambda (e p)
                            (let-values (((c k all?) (score e p))) all?))
                          examples predicted))))
       (let-values (((y0 z0) (trm-initial-state model batch-size: B vars: frozen)))
+        (when arrays
+          (let-values (((next free!) (trm-am-device-evaluation am-eval model arrays
+                                                               (device-array-device (cdar arrays))
+                                                               token-lists y0 z0)))
+            (set! on-device (cons next free!))))
         (let loop ((s 1) (y y0) (z z0)
                    (halt-steps (make-list B #f))
                    (halt-exact (make-list B #f))
@@ -831,7 +1103,8 @@
                    (solved-by-step '())
                    (last-predicted #f))
           (if (> s n-sup)
-              (let ((final-exact (exact last-predicted)))
+              (let ((final-exact (begin (when on-device ((cdr on-device)))
+                                        (exact last-predicted))))
                 (let count-cells ((es examples) (ps last-predicted) (counted 0) (correct 0))
                   (if (pair? es)
                       (let-values (((c k all?) (score (car es) (car ps))))
@@ -883,7 +1156,10 @@
      data item: the configuration, the variables, the EMA parameters,
      the optimizer state and moments, the trainer's settings and step
      count, and the state of its halting-exploration generator.  EXTRA is any further CBOR-serializable data to keep
-     with them, such as a random seed or a position in the data."
+     with them, such as a random seed or a position in the data.  A
+     trainer on a device copies its state to the host first
+     (trainer-sync!)."
+    (trainer-sync! trainer)
     (let ((model (trainer-model trainer))
           (optimizer (trainer-optimizer trainer))
           (ema (trainer-ema trainer)))
@@ -911,13 +1187,15 @@
     '((backend . strict) (halt-exploration-rule . per-problem)))
 
   (define (load-trm-checkpoint filepath #!key (schedule #f) (gradient-monitor #f)
-                               (update-monitor #f) (overrides '()))
+                               (update-monitor #f) (overrides '()) (device #f))
     "Reads a checkpoint written by save-trm-checkpoint and returns two
      values: a trainer in the saved state, whose model is
      (trainer-model trainer), and the extra data.  A trainer that used
      its own learning-rate schedule needs it again as SCHEDULE.  The
      trainer records its gradients in GRADIENT-MONITOR and its updates
-     in UPDATE-MONITOR when given.
+     in UPDATE-MONITOR when given, and trains on DEVICE when given (see
+     make-trm-trainer; the checkpoint's backend must then be am, or be
+     given as an override).
      OVERRIDES is an association list of trainer settings that replace
      the saved ones, for example ((total-steps . 16000)) to extend the
      cosine decay of a run that is trained further, or ((backend . am))
@@ -973,6 +1251,7 @@
                              schedule: schedule
                              gradient-monitor: gradient-monitor
                              update-monitor: update-monitor
+                             device: device
                              rng: (and rng-data (rng-from-state rng-data))
                              keywords)))
         (restore-optimizer! (trainer-optimizer trainer) (checkpoint-ref ckpt 'optimizer))

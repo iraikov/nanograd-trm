@@ -103,12 +103,13 @@
   ;;; ==================================================================
 
   (define (sudoku-evaluate model puzzles #!key (vars #f) (n-sup #f) (chunk 64) (trace? #f)
-                           (confidence? #f) (halt-threshold 0.5) (backend 'strict))
+                           (confidence? #f) (halt-threshold 0.5) (backend 'strict) (arrays #f))
     "Evaluates MODEL on the list of sudoku-puzzle records PUZZLES, running
      trm-evaluate on chunks of at most CHUNK puzzles (with the variables
      VARS, default the model's own, and N-SUP supervision steps, default
      the configuration's; a puzzle halts at the first step whose halting
-     probability exceeds HALT-THRESHOLD; BACKEND as in trm-evaluate).  Scores only the blank cells.  Returns an
+     probability exceeds HALT-THRESHOLD; BACKEND and ARRAYS, device
+     arrays of the variables, as in trm-evaluate).  Scores only the blank cells.  Returns an
      association list:
        count                  number of puzzles
        cell-accuracy          blank cells right after the last step
@@ -142,7 +143,7 @@
                                          vars: vars n-sup: n-sup trace?: #t
                                          confidence?: confidence?
                                          halt-threshold: halt-threshold
-                                         backend: backend))
+                                         backend: backend arrays: arrays))
                          chunks))
            (halts (append-map (lambda (r) (alist-ref 'halt-steps r)) results))
            (by-step (lambda (key)

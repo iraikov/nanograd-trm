@@ -22,7 +22,10 @@
         (only nanograd-self-supervised-losses consistency-loss smoothness-loss)
         nanograd-trm
         nanograd-trm-am
-        nanograd-trm-train)
+        nanograd-trm-train
+        (only nanograd-array-morphisms am-function-stats am-function-plan-summary)
+        (only array-morphisms-ssa segop-fusion)
+        (only array-morphisms-function dry-trace))
 
 ;;; ==================================================================
 ;;; Helpers
@@ -302,5 +305,43 @@
   (test-assert "an unknown trainer backend" (raises? (lambda () (make-trm-trainer (make-model 1) backend: 'gpu))))
   (test-assert "an unknown evaluation backend"
     (raises? (lambda () (trm-evaluate (make-model 1) examples backend: 'gpu)))))
+
+
+;;; ==================================================================
+;;; Dry traces
+;;; ==================================================================
+
+;; A training function that traces dry (as on a device) has the replay
+;; plan and buffer pool of one that traces computing, and their replays
+;; give the same values.
+(for-each
+ (lambda (network)
+   (for-each
+    (lambda (fusion)
+      (test-group (sprintf "dry trace, ~a network, fusion ~a" network fusion)
+        (parameterize ((segop-fusion fusion))
+          (let* ((model (make-model 5 network: network n: 3))
+                 (fc (make-trm-train-function model))
+                 (fd (make-trm-train-function model)))
+            (let-values (((y0 z0) (trm-initial-state model batch-size: (length problems))))
+              (let* ((run (lambda (f)
+                            (zero-grad-layer! model)
+                            (let ((r (trm-am-train-step f model (map car problems) (map cadr problems)
+                                                        (map caddr problems) y0 z0 largest: 8)))
+                              (list (map (lambda (p) (values-of (cdr p))) r) (gradients model)))))
+                     (c1 (parameterize ((dry-trace #f)) (run fc)))
+                     (c2 (parameterize ((dry-trace #f)) (run fc)))
+                     (d1 (parameterize ((dry-trace 'always)) (run fd)))
+                     (d2 (parameterize ((dry-trace 'always)) (run fd))))
+                (test "the second function traced dry"
+                      'dry (cdr (assq 'trace (car (am-function-stats fd)))))
+                (test-assert "same replay plan, output specs and buffer pool"
+                  (equal? (am-function-plan-summary fc) (am-function-plan-summary fd)))
+                (test-assert "the replays give the same outputs and gradients"
+                  (and (equal? d1 c2) (equal? d2 c2)))
+                (test-assert "the computing trace is close to them"
+                  (every (lambda (a b) (every close? a b)) c1 c2))))))))
+    '(#t all)))
+ '(mixer attention))
 
 (test-exit)

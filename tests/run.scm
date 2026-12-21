@@ -34,6 +34,7 @@
     "test-trm"
     "test-trm-train"
     "test-trm-am"
+    "test-trm-device"
     "test-sudoku"
     "test-analysis"
     "test-health"))

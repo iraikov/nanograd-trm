@@ -94,7 +94,8 @@
    (only nanograd-array-morphisms am-function-place am-function-call/async am-binding-leaves
          morphism->srfi4)
    (only nanograd-device-train make-device-train-state device-train-update! device-train-arrays
-         device-train-ema-arrays device-train-sync! make-device-row-gather)
+         device-train-ema-arrays device-train-sync! make-device-row-gather
+         device-train-place device-train-step/async!)
    (only array-morphisms-core make-morphism)
    (only array-morphisms-device-array device? device-put device-copy device-get
          device-array-free! device-array? device-array-device future-value)
@@ -396,7 +397,8 @@
                             (ce-loss-weight 1.0)
                             (initial-step 0)
                             (backend 'strict)
-                            (device #f))
+                            (device #f)
+                            (fused-update #t))
     "A trainer for the TRM MODEL (from make-trm).
 
      The learning rate at optimizer step k (counted from 0) is
@@ -435,9 +437,13 @@
      device; it needs BACKEND 'am.  The parameters, the AdamW moments and
      the EMA parameters are copied to the device on the first batch and
      stay there; clipping, the optimizer step (with LEARNING-RATE-SCALES)
-     and the EMA update run there as one compiled update function
-     (make-device-train-state of nanograd-device-train), and so do the
-     states y and z of a batch.  A supervision step reads back the halting
+     and the EMA update run there, and so do the states y and z of a
+     batch.  With FUSED-UPDATE true (the default), one call per
+     supervision step computes the step, its gradients and the update
+     (device-train-place of nanograd-device-train), so the gradients never
+     leave the device; with FUSED-UPDATE #f, or with a GRADIENT-MONITOR,
+     the step's call returns the gradients as device arrays and a
+     separate update function takes them (make-device-train-state).  A supervision step reads back the halting
      logits, the halting targets and the scalars of its record, which the
      program computes (cell counts and state statistics over the active
      problems; a tie for the largest logit counts as correct).  A halted
@@ -634,13 +640,15 @@
            (am-step #f)
            ;; With a device: the training state, made on the first batch;
            ;; the step's bindings placed there; the row gather of y and z;
-           ;; the initial states by batch size, ((B y0 . z0) ...); and
-           ;; whether the gradient monitor's warning was given.
+           ;; the initial states by batch size, ((B y0 . z0) ...);
+           ;; whether the gradient monitor's warning was given; and whether
+           ;; the update runs inside the step's call.
            (dstate #f)
            (placed #f)
            (row-gather #f)
            (initial-states '())
-           (monitor-warned? #f))
+           (monitor-warned? #f)
+           (fused? (and fused-update (not gradient-monitor))))
 
       ;; The loss of one supervision step over the problems EXAMPLES, the
       ;; step's statistics, and per problem 1 if it is solved, else 0.  Each problem's cross-entropy is the
@@ -858,16 +866,25 @@
                (batch (filter (lambda (b) (memq (car b) '(tokens targets row-weights counted valid)))
                               bindings)))
           (unless placed
-            (set! placed (am-function-place am-step bindings device arrays: (device-train-arrays st))))
-          (let-values (((outs grads completion)
-                        (am-function-call/async am-step placed fetch: step-fetch
-                                                replace: (append (device-train-arrays st)
-                                                                 `((y . ,y) (z . ,z))
-                                                                 batch))))
-            (when gradient-monitor (install-host-gradients! grads))
+            (set! placed (if fused?
+                             (device-train-place st am-step bindings)
+                             (am-function-place am-step bindings device arrays: (device-train-arrays st)))))
+          (let*-values (((lr) (learning-rate-at step))
+                        ((outs grads norm)
+                         (if fused?
+                             (let-values (((outs norm completion)
+                                           (device-train-step/async! st placed fetch: step-fetch learning-rate: lr
+                                                                     replace: (append `((y . ,y) (z . ,z)) batch))))
+                               (values outs '() norm))
+                             (let-values (((outs grads completion)
+                                           (am-function-call/async am-step placed fetch: step-fetch
+                                                                   replace: (append (device-train-arrays st)
+                                                                                    `((y . ,y) (z . ,z))
+                                                                                    batch))))
+                               (when gradient-monitor (install-host-gradients! grads))
+                               (values outs grads #f)))))
             (let* ((health (and gradient-monitor (record-step! gradient-monitor step params)))
-                   (lr (learning-rate-at step))
-                   (norm (device-train-update! st grads learning-rate: lr)))
+                   (norm (or norm (device-train-update! st grads learning-rate: lr))))
               (for-each (lambda (g) (device-array-free! (cdr g))) grads)
               (for-each (lambda (o)
                           (unless (or (memq (car o) step-fetch) (memq (car o) '(y z)))

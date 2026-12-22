@@ -133,7 +133,8 @@ See `examples/example-sudoku.scm` for a longer walk-through.
                         (halt-loss-weight 1.0)
                         (lambda-consistency 0.0) (lambda-smoothness 0.0)
                         (backend 'strict)    ; or 'am
-                        (device #f))         ; a device: train there (backend 'am)
+                        (device #f)          ; a device: train there (backend 'am)
+                        (fused-update #t))   ; the update inside each step's call
 
 (trm-train-batch! trainer examples)          ; one batch; returns a record per step
 (trm-evaluate model examples #:key vars)     ; accuracy and halting steps
@@ -145,9 +146,11 @@ See `examples/example-sudoku.scm` for a longer walk-through.
 
 With `device:`, the parameters, the optimizer moments, the EMA and the
 states of a batch stay on the device for the whole run. Clipping, the
-AdamW step and the EMA update run there as one compiled function. Each
-supervision step reads back only the halting values and the scalars of
-its record. The device can be the host device, or a GPU device of an
+AdamW step and the EMA update run there, inside the supervision step's
+own call, so the gradients never leave the device (`fused-update: #f`
+runs them as a separate call; so does a gradient monitor, which needs
+the gradients). Each supervision step reads back only the halting values
+and the scalars of its record. The device can be the host device, or a GPU device of an
 application that loads a GPU backend (the `array-morphisms-gpu` egg).
 nanograd-trm itself does not depend on that egg.
 

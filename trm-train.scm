@@ -786,7 +786,7 @@
         (unless dstate
           (set! dstate (make-device-train-state
                         device `((vars . ,(trm-vars model))) optimizer
-                        max-grad-norm: max-grad-norm ema-decay: ema-decay
+                        max-grad-norm: max-grad-norm grad-norm: #t ema-decay: ema-decay
                         ema-init: (if ema (am-binding-leaves (cons 'vars eval-vars)) '())
                         learning-rate-scales: learning-rate-scales
                         name: 'trm-update)))
@@ -884,7 +884,7 @@
                                (when gradient-monitor (install-host-gradients! grads))
                                (values outs grads #f)))))
             (let* ((health (and gradient-monitor (record-step! gradient-monitor step params)))
-                   (norm (or norm (device-train-update! st grads learning-rate: lr))))
+                   (norm (if fused? norm (device-train-update! st grads learning-rate: lr))))
               (for-each (lambda (g) (device-array-free! (cdr g))) grads)
               (for-each (lambda (o)
                           (unless (or (memq (car o) step-fetch) (memq (car o) '(y z)))

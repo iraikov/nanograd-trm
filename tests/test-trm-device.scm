@@ -27,7 +27,9 @@
         nanograd-trm
         nanograd-trm-am
         nanograd-trm-train
-        (only array-morphisms-device-array host-device device-array? device-get))
+        (chicken port)
+        (only array-morphisms-device-array host-device device-array? device-get device?
+              device-name device-memory-info device-out-of-memory? device-out-of-memory-requested))
 
 ;;; ==================================================================
 ;;; Helpers
@@ -244,5 +246,42 @@
   (test-assert "evaluation arrays without the am backend"
     (error-says? (lambda () (trm-evaluate (make-model 3) examples arrays: '((x . 1))))
                  "give backend: 'am")))
+
+(test-group "the device memory check"
+  ;; A device that reports the memory given, as a GPU device does.
+  (define (device-with free #!optional (total (* 1024 1024 1024)))
+    (object ((device? self) #t)
+            ((device-name self) "test device")
+            ((device-memory-info self)
+             `((total . ,total) (free . ,free) (free-estimated? . #f) (held . 0)
+               (held-by . ()) (max-allocation . ,total)))))
+  (define margin (* 64 1024 1024))
+  (let* ((model (make-model 1))
+         (e (trm-device-memory-check model (host-device) 16)))
+    (test-assert "the step has buffers" (> (field e 'step) 0))
+    (test-assert "the largest buffer is among them" (<= (field e 'largest) (field e 'step)))
+    (test-assert "the state holds the parameters and y and z" (> (field e 'state) 0))
+    (test "needed is the step and the state" (+ (field e 'step) (field e 'state)) (field e 'needed))
+    (test-assert "all batch sizes need more than the full batch" (> (field e 'all-sizes) (field e 'needed)))
+    (test-assert "the host device reports no memory" (not (assq 'free e)))
+    (let ((e2 (trm-device-memory-check model (device-with (* 1024 1024 1024)) 16)))
+      (test "a device with room gives the same estimate" (field e 'needed) (field e2 'needed))
+      (test "and reports its free memory" (* 1024 1024 1024) (field e2 'free)))
+    (let ((exn (condition-case (begin (trm-device-memory-check model (device-with (+ margin (field e 'needed) -1)) 16) #f)
+                 (x (device-out-of-memory) x))))
+      (test-assert "a device without room refuses" (device-out-of-memory? exn))
+      (test "the refusal asks for the step and the state" (field e 'needed) (device-out-of-memory-requested exn))
+      (let ((m (get-condition-property exn 'exn 'message "")))
+        (test-assert "it names the training and the batch"
+          (substring-index "training the TRM model (hidden size 8) with batches of 16 problems" m))
+        (test-assert "it names the step's buffers" (substring-index "The supervision step's" m))
+        (test-assert "it suggests a smaller batch" (substring-index "a batch of at most about" m))))
+    (let* ((free (+ margin (quotient (+ (field e 'needed) (field e 'all-sizes)) 2)))
+           (text (call-with-output-string
+                  (lambda (port)
+                    (parameterize ((current-error-port port))
+                      (trm-device-memory-check model (device-with free) 16))))))
+      (test-assert "when only the full batch fits it warns about the smaller sizes"
+        (substring-index "also runs at the smaller sizes 8, 4, 2, 1" text)))))
 
 (test-exit)

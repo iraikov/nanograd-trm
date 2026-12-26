@@ -229,7 +229,8 @@
         (only array-morphisms-blas-egg-backend make-blas-egg-backend)
         (only array-morphisms-activation-exec register-activation-backend!)
         (only array-morphisms-crunch-activations make-crunch-activation-backend)
-        (only array-morphisms-crunch-codegen register-crunch-codegen-backend!))
+        (only array-morphisms-crunch-codegen register-crunch-codegen-backend!)
+        (only array-morphisms-device-array device-bytes-text))
 
 ;;; ==================================================================
 ;;; Settings
@@ -538,6 +539,48 @@
 ;; largest and smallest parameter norms).
 (define monitor (make-gradient-monitor))
 
+;; Registers the array-morphisms backends of the am backend, once.
+(define am-backends-registered? #f)
+(define (register-am-backends!)
+  (unless am-backends-registered?
+    (register-blas-backend! (make-blas-egg-backend))
+    (register-activation-backend! (make-crunch-activation-backend))
+    (register-crunch-codegen-backend!)
+    (set! am-backends-registered? #t)))
+
+;; On a device run, checks that training MODEL fits the device's memory
+;; (see trm-device-memory-check) and prints the estimate.  It runs before
+;; the residual-scale calibration and the first batch, so that a batch too
+;; large is refused in seconds.
+(define (check-device-memory! model)
+  (when device
+    (register-am-backends!)
+    (let* ((e (trm-device-memory-check model device (setting 'batch)
+                                       ema?: (and (setting 'ema) #t)
+                                       halt-loss-weight: (setting 'halt-loss-weight)
+                                       cross-entropy: (setting 'cross-entropy)
+                                       lambda-consistency: (setting 'lambda-consistency)
+                                       lambda-smoothness: (setting 'lambda-smoothness)))
+           (gb (lambda (k) (device-bytes-text (alist-ref k e)))))
+      (printf "Device memory for batches of ~A: step buffers ~A and training state ~A~A; all batch sizes ~A~%"
+              (setting 'batch) (gb 'step) (gb 'state)
+              (if (alist-ref 'total e)
+                  (sprintf " of ~A (~A free)" (gb 'total) (gb 'free))
+                  "")
+              (gb 'all-sizes)))))
+
+;; A model of the run's shape, uncalibrated, for check-device-memory!.
+(define (shape-model)
+  (make-trm (make-trm-config (sudoku-vocab-size shape) (sudoku-shape-cells shape)
+                             hidden-dim: (setting 'hidden-dim)
+                             n-layers: (setting 'n-layers)
+                             n: (setting 'n) T: (setting 'T) n-sup: (setting 'n-sup)
+                             network: (setting 'network)
+                             multiple-of: (setting 'multiple-of)
+                             residual-scale: (if (number? (setting 'residual-scale)) (setting 'residual-scale) 1.0)
+                             dtype: (setting 'dtype))
+            rng: (make-rng (setting 'model-seed))))
+
 (define (make-new-trainer)
   (let* ((config (make-trm-config (sudoku-vocab-size shape) (sudoku-shape-cells shape)
                                   hidden-dim: (setting 'hidden-dim)
@@ -645,7 +688,9 @@
                 (alist-ref 'batch extra)
                 (rng-from-state (alist-ref 'rng-state extra))
                 (alist-ref 'order extra)))
-      (values (make-new-trainer) 0 (make-rng (setting 'data-seed)) '())))
+      (begin
+        (check-device-memory! (shape-model))
+        (values (make-new-trainer) 0 (make-rng (setting 'data-seed)) '()))))
 
 (define model (trainer-model trainer))
 
@@ -653,10 +698,9 @@
 ;; the one saved in the checkpoint unless backend is given again.
 (define backend (alist-ref 'backend (trainer-settings trainer)))
 
-(when (eq? backend 'am)
-  (register-blas-backend! (make-blas-egg-backend))
-  (register-activation-backend! (make-crunch-activation-backend))
-  (register-crunch-codegen-backend!))
+(when (eq? backend 'am) (register-am-backends!))
+
+(when (or resuming? forking?) (check-device-memory! model))
 
 (printf "~A ~A: ~A training and ~A held-out ~Ax~A puzzles, ~A parameters~%"
         (cond (resuming? "Resuming") (forking? "Forking") (else "Starting")) out-dir

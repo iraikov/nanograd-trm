@@ -59,6 +59,7 @@
    trainer-device trainer-eval-arrays trainer-sync!
    trm-train-batch!
    record-update!
+   trm-device-memory-check
 
    ;; Evaluation
    trm-evaluate halt-logit-threshold
@@ -92,13 +93,15 @@
          trm-am-eval-function trm-am-deep-recursion trm-am-train-bindings
          trm-am-bucket-size trm-am-device-evaluation)
    (only nanograd-array-morphisms am-function-place am-function-call/async am-binding-leaves
-         morphism->srfi4)
+         morphism->srfi4 am-function-memory)
    (only nanograd-device-train make-device-train-state device-train-update! device-train-arrays
          device-train-ema-arrays device-train-sync! make-device-row-gather
          device-train-place device-train-step/async!)
    (only array-morphisms-core make-morphism)
    (only array-morphisms-device-array device? device-put device-copy device-get
-         device-array-free! device-array? device-array-device future-value)
+         device-array-free! device-array? device-array-device future-value
+         device-memory-info device-out-of-memory-error device-bytes-text device-label)
+   (only (chicken string) string-intersperse)
    )
 
   ;;; ==================================================================
@@ -368,6 +371,115 @@
                        (do ((i 0 (+ i 1))) ((= i (vlength v)))
                          (vset! v i (+ (vref b i) (* c (- (vref v i) (vref b i))))))))))))))
      params before factors))
+
+  ;;; ==================================================================
+  ;;; Device memory
+  ;;; ==================================================================
+
+  ;; The size in bytes of one element of dtype.
+  (define (dtype-bytes dtype)
+    (case dtype ((f64 s64 u64) 8) ((f32 s32 u32) 4) (else 8)))
+
+  ;; The bytes of the tensor t.
+  (define (tensor-bytes t)
+    (* (apply * (tensor-shape t)) (dtype-bytes (tensor-dtype t))))
+
+  ;; The largest batch, rounded down to a multiple of 8 when at least 8,
+  ;; whose bytes, fixed plus per-row times the batch, stay within room.
+  (define (batch-within room fixed per-row)
+    (let ((b (if (> per-row 0) (inexact->exact (floor (/ (- room fixed) per-row))) 0)))
+      (cond ((< b 1) 0) ((< b 8) b) (else (* 8 (quotient b 8))))))
+
+  (define (trm-device-memory-check model device batch-size
+                                   #!key (ema? #t) (halt-loss-weight 1.0) (cross-entropy 'softmax)
+                                   (lambda-consistency 0.0) (lambda-smoothness 0.0))
+    "Estimates the device memory that training MODEL on DEVICE with
+     batches of BATCH-SIZE problems needs, and checks it against the
+     memory DEVICE has free, before any long work such as a calibration
+     or the first batch.  A dry trace of the supervision step for the full
+     batch measures its buffers; it takes seconds and commits no memory.
+     The training state adds the parameters, the two AdamW moments, the
+     EMA (with EMA?) and the states y and z.  The keyword arguments
+     HALT-LOSS-WEIGHT to LAMBDA-SMOOTHNESS are the trainer's (see
+     make-trm-trainer).
+
+     When the step and the state do not fit the free memory less a margin
+     for the driver (the larger of 64 MiB and a fiftieth of the device),
+     it signals device-out-of-memory (array-morphisms-device-array) with
+     the largest batch that fits.  A batch whose problems halt runs at
+     smaller batch sizes as well (powers of two), and each size keeps its
+     own buffers; when all of them together do not fit, it warns and
+     names the largest batch for which they do.  On a device that does
+     not report its memory, such as the host device, it only estimates.
+
+     Returns an association list: step (bytes of the step's buffers),
+     buffers (their count), largest (bytes of the largest), state (bytes
+     of the training state), needed (step plus state), all-sizes (the
+     bytes of all the batch sizes' buffers and the state), and, when the
+     device reports its memory, total, free and margin."
+    (let* ((config (trm-config model))
+           (B batch-size)
+           (L (trm-config-seq-len config))
+           (f (make-trm-train-function model halt-loss-weight: halt-loss-weight
+                                       cross-entropy: cross-entropy
+                                       lambda-consistency: lambda-consistency
+                                       lambda-smoothness: lambda-smoothness
+                                       donate: '((y . y) (z . z))
+                                       statistics?: #t))
+           (problems (list-tabulate B (lambda (b) (make-list L 0))))
+           (weights (list-tabulate B (lambda (b) (make-list L 1)))))
+      (let*-values (((y0 z0) (trm-initial-state model batch-size: B)))
+        (let* ((memory (am-function-memory f (trm-am-train-bindings model problems y0 z0 problems weights)))
+               (step (cdr (assq 'bytes memory)))
+               (params (apply + (map (lambda (l) (tensor-bytes (cdr l)))
+                                     (am-binding-leaves (cons 'vars (trm-vars model))))))
+               (fixed (* params (if ema? 4 3)))
+               (states (+ (tensor-bytes y0) (tensor-bytes z0)))
+               (per-row (/ (+ step states) B))
+               (state (+ fixed states))
+               (needed (+ step state))
+               ;; The batch sizes a batch shrinks to: B and the powers of
+               ;; two below it.
+               (sizes (cons B (let loop ((b 1) (l '())) (if (< b B) (loop (* 2 b) (cons b l)) l))))
+               (all-rows (apply + sizes))
+               (all-sizes (+ fixed (* per-row all-rows)))
+               (info (device-memory-info device))
+               (estimate `((step . ,step) (buffers . ,(cdr (assq 'buffers memory)))
+                           (largest . ,(cdr (assq 'largest memory)))
+                           (state . ,state) (needed . ,needed)
+                           (all-sizes . ,(inexact->exact (round all-sizes))))))
+          (if (not info)
+              estimate
+              (let* ((total (cdr (assq 'total info)))
+                     (free (cdr (assq 'free info)))
+                     (margin (max (* 64 1024 1024) (quotient total 50)))
+                     (room (- free margin))
+                     (estimate (append estimate `((total . ,total) (free . ,free) (margin . ,margin)))))
+                (when (> needed room)
+                  (let ((fit (batch-within room fixed per-row))
+                        (fit-all (batch-within room fixed (* per-row (/ all-rows B)))))
+                    (device-out-of-memory-error
+                     'trm-device-memory-check device needed
+                     (sprintf "training the TRM model (hidden size ~a) with batches of ~a problems"
+                              (trm-config-hidden-dim config) B)
+                     details: (sprintf "The supervision step's ~a buffers hold ~a, the largest ~a; the training state (parameters, AdamW moments~a, y and z) holds ~a. Including a margin of ~a for the driver, ~a."
+                                       (cdr (assq 'buffers memory)) (device-bytes-text step)
+                                       (device-bytes-text (cdr (assq 'largest memory)))
+                                       (if ema? ", EMA" "") (device-bytes-text state)
+                                       (device-bytes-text margin)
+                                       (cond ((= fit 0) "not even a batch of one problem fits")
+                                             ((= fit-all fit) (sprintf "a batch of at most about ~a problems fits" fit))
+                                             (else (sprintf "a batch of at most about ~a problems fits, but only about ~a if the smaller batch sizes that halting leads to must fit as well (each size keeps its own buffers)"
+                                                            fit fit-all)))))))
+                (when (> all-sizes room)
+                  (warning
+                   (sprintf "trm-device-memory-check: a batch of ~a problems fits the device ~a, but a batch whose problems halt also runs at the smaller sizes ~a, each with its own buffers; all of them together need about ~a, more than the ~a free (less a margin of ~a). The run may fail when a batch first shrinks to a size whose buffers no longer fit. A batch of at most about ~a problems keeps all of them within the free memory."
+                            B (device-label device)
+                            (string-intersperse (map number->string (cdr sizes)) ", ")
+                            (device-bytes-text (inexact->exact (round all-sizes)))
+                            (device-bytes-text free) (device-bytes-text margin)
+                            (batch-within room fixed (* per-row (/ all-rows B))))))
+                estimate))))))
 
   (define (make-trm-trainer model
                             #!key
